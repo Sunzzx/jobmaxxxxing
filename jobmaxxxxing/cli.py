@@ -42,10 +42,15 @@ def _interactive_linkedin_login() -> int:
 
     LINKEDIN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
+        launch_kwargs = {
+            "headless": False,
+            "ignore_default_args": ["--enable-automation"],
+            "args": ["--disable-blink-features=AutomationControlled"],
+        }
         try:
-            browser = p.chromium.launch(headless=False)
+            browser = p.chromium.launch(channel="chrome", **launch_kwargs)
         except Exception:
-            browser = p.chromium.launch(channel="chrome", headless=False)
+            browser = p.chromium.launch(**launch_kwargs)
         ctx = browser.new_context()
         page = ctx.new_page()
         page.goto("https://www.linkedin.com/login")
