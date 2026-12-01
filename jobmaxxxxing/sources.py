@@ -21,6 +21,38 @@ CHROME_PERSISTENT_IGNORE_ARGS = [
     "--password-store=basic",
     "--use-mock-keychain",
 ]
+CLEAN_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def apply_stealth(context: Any) -> None:
+    """Hide webdriver automation flag so LinkedIn and ATS bots do not revoke cookies."""
+    try:
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+    except Exception:
+        pass
+
+
+def chrome_profile_has_li_at(profile_dir: Path = CHROME_PROFILE_DIR) -> bool:
+    """Return True if Chrome's SQLite Cookies DB in profile_dir currently stores a LinkedIn li_at cookie."""
+    db = profile_dir / "Default" / "Cookies"
+    if not db.exists():
+        return False
+    try:
+        import sqlite3
+
+        con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+        row = con.execute(
+            "SELECT 1 FROM cookies WHERE host_key LIKE '%linkedin%' AND name='li_at' LIMIT 1"
+        ).fetchone()
+        con.close()
+        return row is not None
+    except Exception:
+        return False
 
 
 def is_chrome_profile_locked(profile_dir: Path = CHROME_PROFILE_DIR) -> bool:
@@ -62,8 +94,13 @@ EXCLUDE_RE = re.compile(
 )
 
 GREENHOUSE_BOARDS = [
-    "togetherai", "scaleai", "databricks", "anthropic",
-    "stripe", "discord", "cloudflare", "gitlab",
+    "discord", "cloudflare", "gitlab", "figma",
+    "reddit", "checkr", "gusto", "affirm",
+    "flexport", "faire", "twilio", "elastic",
+    "mongodb", "anthropic", "togetherai", "scaleai",
+    "vercel", "airtable", "coinbase", "datadog",
+    "brex", "dropbox", "duolingo", "stripe",
+    "databricks",
 ]
 
 LEVER_BOARDS = [
@@ -149,12 +186,25 @@ def _fetch_one_gh(slug: str, limit: int) -> List[JobTarget]:
     return out
 
 
+def _interleave(buckets: List[List[JobTarget]]) -> List[JobTarget]:
+    out: List[JobTarget] = []
+    idx = 0
+    while True:
+        progressed = False
+        for b in buckets:
+            if idx < len(b):
+                out.append(b[idx])
+                progressed = True
+        if not progressed:
+            break
+        idx += 1
+    return out
+
+
 def fetch_greenhouse_jobs(boards: List[str] | None = None, limit_per_board: int = 4) -> List[JobTarget]:
-    targets: List[JobTarget] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        for res in ex.map(lambda s: _fetch_one_gh(s, limit_per_board), boards or GREENHOUSE_BOARDS):
-            targets.extend(res)
-    return targets
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        buckets = list(ex.map(lambda s: _fetch_one_gh(s, limit_per_board), boards or GREENHOUSE_BOARDS))
+    return _interleave(buckets)
 
 
 def _fetch_one_lever(slug: str, limit: int) -> List[JobTarget]:
@@ -178,11 +228,9 @@ def _fetch_one_lever(slug: str, limit: int) -> List[JobTarget]:
 
 
 def fetch_lever_jobs(boards: List[str] | None = None, limit_per_board: int = 4) -> List[JobTarget]:
-    targets: List[JobTarget] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        for res in ex.map(lambda s: _fetch_one_lever(s, limit_per_board), boards or LEVER_BOARDS):
-            targets.extend(res)
-    return targets
+        buckets = list(ex.map(lambda s: _fetch_one_lever(s, limit_per_board), boards or LEVER_BOARDS))
+    return _interleave(buckets)
 
 
 def _fetch_one_ashby(slug: str, limit: int) -> List[JobTarget]:
@@ -204,11 +252,9 @@ def _fetch_one_ashby(slug: str, limit: int) -> List[JobTarget]:
 
 
 def fetch_ashby_jobs(boards: List[str] | None = None, limit_per_board: int = 4) -> List[JobTarget]:
-    targets: List[JobTarget] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        for res in ex.map(lambda s: _fetch_one_ashby(s, limit_per_board), boards or ASHBY_BOARDS):
-            targets.extend(res)
-    return targets
+        buckets = list(ex.map(lambda s: _fetch_one_ashby(s, limit_per_board), boards or ASHBY_BOARDS))
+    return _interleave(buckets)
 
 
 def fetch_linkedin_easy_apply_jobs(queries: List[str] | None = None, max_jobs: int = 12) -> List[JobTarget]:
@@ -221,7 +267,8 @@ def fetch_linkedin_easy_apply_jobs(queries: List[str] | None = None, max_jobs: i
 
         with sync_playwright() as p:
             launch_args = ["--disable-blink-features=AutomationControlled"]
-            if CHROME_PROFILE_DIR.exists():
+            use_profile = CHROME_PROFILE_DIR.exists() and chrome_profile_has_li_at(CHROME_PROFILE_DIR)
+            if use_profile:
                 if is_chrome_profile_locked(CHROME_PROFILE_DIR):
                     return []
                 ctx = p.chromium.launch_persistent_context(
@@ -233,12 +280,16 @@ def fetch_linkedin_easy_apply_jobs(queries: List[str] | None = None, max_jobs: i
                     viewport={"width": 1280, "height": 900},
                 )
                 browser = None
-            else:
+            elif LINKEDIN_STATE_PATH.exists():
                 browser = p.chromium.launch(headless=True, args=launch_args)
                 ctx = browser.new_context(
                     storage_state=str(LINKEDIN_STATE_PATH),
+                    user_agent=CLEAN_USER_AGENT,
                     viewport={"width": 1280, "height": 900},
                 )
+            else:
+                return []
+            apply_stealth(ctx)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.set_default_timeout(12000)
 
@@ -256,14 +307,34 @@ def fetch_linkedin_easy_apply_jobs(queries: List[str] | None = None, max_jobs: i
                     if "/login" in page.url:
                         break
                     page.evaluate("""() => {
-                        const pane = document.querySelector('.jobs-search-results-list, .scaffold-layout__list > div');
+                        const pane = document.querySelector('.jobs-search-results-list, .scaffold-layout__list > div, [componentkey="SearchResultsMainContent"]');
                         if (pane) pane.scrollTop = pane.scrollHeight;
                     }""")
                     page.wait_for_timeout(800)
                     cards = page.evaluate("""() => {
                         const out = [];
+                        const seen = new Set();
+                        for (const card of document.querySelectorAll('[componentkey^="job-card-component-ref-"][role="button"], div[componentkey^="job-card-component-ref-"]')) {
+                            const ckey = card.getAttribute('componentkey') || '';
+                            const m = ckey.match(/job-card-component-ref-(\\d+)/);
+                            if (!m) continue;
+                            const url = 'https://www.linkedin.com/jobs/view/' + m[1] + '/';
+                            if (seen.has(url)) continue;
+                            seen.add(url);
+                            const lines = (card.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                            if (!lines.length) continue;
+                            // SDUI cards duplicate title on line 0 (with "Selected, " / "(Verified job)") and line 1 (clean title)
+                            const rawTitle = (lines.length >= 3 ? lines[1] : lines[0])
+                                .replace(/^Selected,\\s*/i, '')
+                                .replace(/\\s*\\(Verified job\\)$/i, '')
+                                .trim();
+                            const company = lines.length >= 3 ? lines[2] : (lines[1] || 'LinkedIn Employer');
+                            out.push({url, title: rawTitle, lines: [company, ...lines]});
+                        }
                         for (const a of document.querySelectorAll('a[href*="/jobs/view/"]')) {
                             const href = a.href.split('?')[0];
+                            if (seen.has(href)) continue;
+                            seen.add(href);
                             const card = a.closest('li, div[data-job-id], .job-card-container') || a.parentElement;
                             const lines = (card ? card.innerText : a.innerText).split('\\n').map(s => s.trim()).filter(Boolean);
                             out.push({url: href, title: (a.innerText || lines[0] || '').trim(), lines: lines.slice(0, 4)});
@@ -313,17 +384,17 @@ def fetch_remoteok_ats_jobs(limit: int = 30) -> List[JobTarget]:
     return targets
 
 
-def discover_live_jobs(seen_ids: Set[str], max_results: int = 40, include_linkedin: bool = True) -> List[JobTarget]:
+def discover_live_jobs(seen_ids: Set[str], max_results: int = 70, include_linkedin: bool = True) -> List[JobTarget]:
     """Gather live jobs across Ashby, Lever, Greenhouse, LinkedIn Easy Apply, and RemoteOK in balanced round-robin."""
     buckets: List[List[JobTarget]] = []
     if include_linkedin:
-        buckets.append(fetch_linkedin_easy_apply_jobs(max_jobs=12))
+        buckets.append(fetch_linkedin_easy_apply_jobs(max_jobs=15))
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        f_ashby = ex.submit(fetch_ashby_jobs, None, 3)
-        f_lever = ex.submit(fetch_lever_jobs, None, 3)
-        f_gh = ex.submit(fetch_greenhouse_jobs, None, 3)
-        f_rok = ex.submit(fetch_remoteok_ats_jobs, 30)
-        buckets.extend([f_ashby.result(), f_lever.result(), f_gh.result(), f_rok.result()])
+        f_ashby = ex.submit(fetch_ashby_jobs, None, 4)
+        f_lever = ex.submit(fetch_lever_jobs, None, 4)
+        f_gh = ex.submit(fetch_greenhouse_jobs, None, 4)
+        f_rok = ex.submit(fetch_remoteok_ats_jobs, 40)
+        buckets.extend([f_gh.result(), f_ashby.result(), f_lever.result(), f_rok.result()])
 
     deduped: List[JobTarget] = []
     local_seen: Set[str] = set(seen_ids)

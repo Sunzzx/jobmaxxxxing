@@ -29,7 +29,8 @@ class CandidateProfile:
     graduation_year: str = "2027"
     github: str = "https://github.com/Sunzzx"
     linkedin: str = "https://www.linkedin.com/in/ayushkandwal/"
-    portfolio: str = "https://github.com/Sunzzx"
+    portfolio: str = "https://sunzzx.github.io/ayush-kandwal-portfolio/"
+    x_profile: str = "https://x.com/its_ayu5"
     hackerone: str = "https://hackerone.com/sunzzx"
     work_authorized_india: bool = True
     requires_sponsorship_us: bool = True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import sys
@@ -109,35 +110,87 @@ def _interactive_linkedin_login() -> int:
     return 0
 
 
-def run_jobmaxxxxing(max_apply: int = 10, max_attempts: int = 30, dry_run: bool = False) -> int:
+def _should_skip_seen(entry: Dict[str, Any], now: datetime.datetime) -> bool:
+    status = str(entry.get("status", "")).upper()
+    if status in ("APPLIED", "ALREADY_APPLIED"):
+        return True
+    if status == "NEEDS_AUTH":
+        return False
+    checked_raw = entry.get("checked_at")
+    if not checked_raw:
+        return False
+    try:
+        checked = datetime.datetime.fromisoformat(str(checked_raw))
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=now.tzinfo)
+        age_hours = (now - checked).total_seconds() / 3600.0
+        cooldown = 24.0 if status == "BLOCKED_CAPTCHA" else 12.0
+        return age_hours < cooldown
+    except Exception:
+        return False
+
+
+def run_jobmaxxxxing(max_apply: int = 10, max_attempts: int = 60, dry_run: bool = False) -> int:
+    lock_fp = None
+    if not dry_run:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = STATE_DIR / "jobmaxxxxing.lock"
+        lock_fp = lock_path.open("w", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("Another jobmaxxxxing run is already in progress; skipping overlap.")
+            lock_fp.close()
+            return 0
+
+    try:
+        return _run_jobmaxxxxing_locked(max_apply=max_apply, max_attempts=max_attempts, dry_run=dry_run)
+    finally:
+        if lock_fp is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                lock_fp.close()
+            except Exception:
+                pass
+
+
+def _run_jobmaxxxxing_locked(max_apply: int = 10, max_attempts: int = 60, dry_run: bool = False) -> int:
     profile = CandidateProfile.load()
     ledger = _load_list(LEDGER_PATH)
     seen_data = _load_list(SEEN_PATH)
+    now = datetime.datetime.now().astimezone()
 
     seen_ids: Set[str] = {str(x.get("id", "")) for x in ledger if x.get("id")}
-    seen_ids.update(str(x.get("id", "")) for x in seen_data if x.get("id"))
+    seen_ids.update(str(x.get("id", "")) for x in seen_data if x.get("id") and _should_skip_seen(x, now))
 
-    targets = discover_live_jobs(seen_ids=seen_ids, max_results=max_attempts)
+    targets = discover_live_jobs(seen_ids=seen_ids, max_results=max(max_attempts + 20, 80))
     if dry_run:
-        for t in targets:
+        for t in targets[:max_attempts]:
             print(f"[DRY-RUN] {t.ats_type.upper()} | {t.company} — {t.role_title} | {t.apply_url}")
         return 0
 
     applied: List[ApplicationResult] = []
     blocked: List[ApplicationResult] = []
+    seen_by_id: Dict[str, Dict[str, Any]] = {str(x["id"]): x for x in seen_data if x.get("id")}
+    linkedin_needs_auth = False
 
-    for job in targets:
+    for job in targets[:max_attempts]:
         if len(applied) >= max_apply:
             break
+        if job.ats_type == "linkedin" and linkedin_needs_auth:
+            continue
         res = apply_to_job(job, profile, headless=True)
-        seen_data.append({
+        if job.ats_type == "linkedin" and res.status == "NEEDS_AUTH":
+            linkedin_needs_auth = True
+        seen_by_id[res.job_id] = {
             "id": res.job_id,
             "company": res.company,
             "role_title": res.role_title,
             "apply_url": res.apply_url,
             "status": res.status,
+            "error": res.error,
             "checked_at": datetime.datetime.now().astimezone().isoformat(),
-        })
+        }
         if res.status == "APPLIED":
             applied.append(res)
             ledger.append({
@@ -154,9 +207,11 @@ def run_jobmaxxxxing(max_apply: int = 10, max_attempts: int = 30, dry_run: bool 
             })
         else:
             blocked.append(res)
+        _save_json(LEDGER_PATH, ledger)
+        _save_json(SEEN_PATH, list(seen_by_id.values())[-600:])
 
     _save_json(LEDGER_PATH, ledger)
-    _save_json(SEEN_PATH, seen_data[-500:])
+    _save_json(SEEN_PATH, list(seen_by_id.values())[-600:])
 
     # User-requested output: ONLY report where we actually applied (no scout fluff)
     if applied:
@@ -173,7 +228,7 @@ def run_jobmaxxxxing(max_apply: int = 10, max_attempts: int = 30, dry_run: bool 
 def main() -> int:
     parser = argparse.ArgumentParser(description="jobmaxxxxing — real-time ATS job application bot")
     parser.add_argument("--max-apply", type=int, default=10, help="Max verified applications per run")
-    parser.add_argument("--max-attempts", type=int, default=30, help="Max ATS forms to attempt per run")
+    parser.add_argument("--max-attempts", type=int, default=60, help="Max ATS forms to attempt per run")
     parser.add_argument("--dry-run", action="store_true", help="List live ATS targets without submitting")
     parser.add_argument("--linkedin-login", action="store_true", help="Open browser to save LinkedIn session")
     args = parser.parse_args()

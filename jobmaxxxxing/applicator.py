@@ -14,8 +14,11 @@ from jobmaxxxxing.solver import answer_text_question, choose_option
 from jobmaxxxxing.sources import (
     CHROME_PERSISTENT_IGNORE_ARGS,
     CHROME_PROFILE_DIR,
+    CLEAN_USER_AGENT,
     LINKEDIN_STATE_PATH,
     JobTarget,
+    apply_stealth,
+    chrome_profile_has_li_at,
     is_chrome_profile_locked,
 )
 
@@ -24,6 +27,8 @@ RECEIPTS_DIR = HERMES_DIR / "state" / "receipts"
 
 CONFIRMATION_PHRASES = (
     "thank you for applying",
+    "thank you for your application",
+    "your application has been received",
     "application has been submitted",
     "application submitted",
     "we've received your application",
@@ -54,7 +59,16 @@ class ApplicationResult:
 def _page_has_blocking_captcha(page: Page) -> bool:
     """Detect only real interactive CAPTCHA / human-verification gates, ignoring passive corner badges."""
     try:
-        for sel in ("iframe[src*='recaptcha'][src*='bframe']", "iframe[src*='turnstile']", "#challenge-form", "#security-input-0"):
+        for sel in (
+            "iframe[src*='recaptcha'][src*='bframe']",
+            "iframe[src*='hcaptcha'][src*='challenge']",
+            "iframe[src*='hcaptcha.com'][src*='frame=challenge']",
+            "iframe[title*='hCaptcha challenge' i]",
+            "iframe[src*='hcaptcha'][title*='challenge' i]",
+            "iframe[src*='turnstile']",
+            "#challenge-form",
+            "#security-input-0",
+        ):
             loc = page.locator(sel)
             if loc.count() > 0 and loc.first.is_visible(timeout=500):
                 if sel == "#security-input-0":
@@ -122,6 +136,8 @@ def _get_field_hint(page: Page, el: Locator) -> str:
 
 def _fill_comboboxes(page: Page, profile: CandidateProfile) -> None:
     """Handle React-Select / ARIA combobox dropdowns and Lever/Greenhouse location autocompletes."""
+    import re as _re
+
     # Lever #location-input autocomplete handling (requires keystrokes, not instant .fill)
     loc_input = page.locator("#location-input:visible")
     if loc_input.count() > 0:
@@ -137,54 +153,68 @@ def _fill_comboboxes(page: Page, profile: CandidateProfile) -> None:
         except Exception:
             pass
 
-    cbs = page.locator("[role='combobox']:visible")
-    for i in range(cbs.count()):
-        cb = cbs.nth(i)
-        try:
-            already = cb.evaluate("""el => {
-                const ctrl = el.closest('[class*="control"], [class*="select"]');
-                const sv = ctrl ? ctrl.querySelector('[class*="singleValue"]') : null;
-                return Boolean(sv && sv.innerText && sv.innerText.trim());
-            }""", timeout=500)
-            if already:
-                continue
-        except Exception:
-            pass
-        try:
-            hint = _get_field_hint(page, cb)
-            hl = hint.lower()
-            search_prefix = ""
-            if "country" in hl:
-                search_prefix = "India"
-            elif "location" in hl or "city" in hl:
-                search_prefix = "Bengaluru"
-            elif "school" in hl or "university" in hl:
-                search_prefix = "Indian Institute of Technology Madras"
-            elif "degree" in hl:
-                search_prefix = "Bachelor"
-            elif "discipline" in hl or "major" in hl:
-                search_prefix = "Data Science"
-
-            cb.click(timeout=1500)
-            if search_prefix:
-                cb.fill(search_prefix, timeout=1500)
-                page.wait_for_timeout(800)
-            else:
-                page.wait_for_timeout(300)
-
-            opts_loc = page.locator("[role='option']:visible, [class*='option']:visible")
-            if opts_loc.count() > 0:
-                opts = [opts_loc.nth(k).inner_text(timeout=500).strip() for k in range(min(opts_loc.count(), 15))]
-                idx = choose_option(hint, opts, profile)
-                opts_loc.nth(idx).click(timeout=1500)
-                page.wait_for_timeout(200)
-            else:
-                page.keyboard.press("Escape")
-        except Exception:
+    for _pass in range(2):
+        progressed = False
+        cbs = page.locator("[role='combobox']:visible")
+        for i in range(cbs.count()):
+            cb = cbs.nth(i)
             try:
-                page.keyboard.press("Escape")
+                already = cb.evaluate("""el => {
+                    let cur = el.parentElement;
+                    for (let k = 0; k < 5 && cur; k++, cur = cur.parentElement) {
+                        const sv = cur.querySelector('[class*="singleValue"], [class*="single-value"], [class*="multi-value"]');
+                        if (sv && sv.innerText && sv.innerText.trim()) return true;
+                    }
+                    return false;
+                }""")
+                if already:
+                    continue
             except Exception:
                 pass
+            try:
+                hint = _get_field_hint(page, cb)
+                hl = hint.lower()
+                search_prefix = ""
+                if _re.search(r"\bcountry\b", hl) and not any(x in hl for x in ("sponsor", "visa", "authorized", "located", "legally")):
+                    search_prefix = "India"
+                elif (_re.search(r"\b(location|city)\b", hl) or "candidate-location" in hl) and "relocat" not in hl:
+                    search_prefix = "Bengaluru"
+                elif "school" in hl or "university" in hl:
+                    search_prefix = "Indian Institute of Technology Madras"
+                elif "degree" in hl:
+                    search_prefix = "Bachelor"
+                elif "discipline" in hl or "major" in hl:
+                    search_prefix = "Data Science"
+
+                cb.scroll_into_view_if_needed(timeout=1500)
+                cb.click(timeout=1500)
+                page.wait_for_timeout(250)
+
+                opts_loc = page.locator("[role='option']:visible, .select__option:visible, [id*='-option-']:visible")
+                # Only type search_prefix when dropdown is large (>15 options) or async (0 options before typing)
+                if search_prefix and (opts_loc.count() == 0 or opts_loc.count() > 15):
+                    cb.press_sequentially(search_prefix, delay=35)
+                    page.wait_for_timeout(1200)
+                    opts_loc = page.locator("[role='option']:visible, .select__option:visible, [id*='-option-']:visible")
+
+                if opts_loc.count() > 0:
+                    opts = [opts_loc.nth(k).inner_text(timeout=500).strip() for k in range(min(opts_loc.count(), 15))]
+                    idx = choose_option(hint, opts, profile)
+                    opts_loc.nth(idx).click(timeout=1500)
+                    progressed = True
+                    page.wait_for_timeout(250)
+                    if page.locator("[role='listbox']:visible").count() > 0:
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(100)
+                else:
+                    page.keyboard.press("Escape")
+            except Exception:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+        if not progressed:
+            break
 
 
 def _fill_radiogroups(page: Page, profile: CandidateProfile) -> None:
@@ -250,19 +280,8 @@ def _fill_radiogroups(page: Page, profile: CandidateProfile) -> None:
         pass
 
 
-def _fill_generic_fields(page: Page, job: JobTarget, profile: CandidateProfile, resume_pdf: Optional[Path]) -> None:
-    """Fill file upload, text/number/textarea inputs, selects, comboboxes, radios, and checkboxes."""
-    if resume_pdf and resume_pdf.exists():
-        file_inputs = page.locator("input[type='file']")
-        if file_inputs.count() > 0:
-            try:
-                file_inputs.first.set_input_files(str(resume_pdf), timeout=3000)
-                page.wait_for_timeout(1200)
-            except Exception:
-                pass
-
+def _fill_text_inputs(page: Page, job: JobTarget, profile: CandidateProfile) -> None:
     has_country_cb = page.locator("[role='combobox'][id='country'], [role='combobox'][aria-label='Country']").count() > 0
-
     inputs = page.locator("input:visible, textarea:visible")
     for i in range(inputs.count()):
         el = inputs.nth(i)
@@ -291,6 +310,43 @@ def _fill_generic_fields(page: Page, job: JobTarget, profile: CandidateProfile, 
         except Exception:
             continue
 
+
+def _fill_generic_fields(page: Page, job: JobTarget, profile: CandidateProfile, resume_pdf: Optional[Path]) -> None:
+    """Fill file upload, text/number/textarea inputs, selects, comboboxes, radios, and checkboxes."""
+    if resume_pdf and resume_pdf.exists():
+        file_inputs = page.locator("input[type='file']")
+        count = file_inputs.count()
+        targets: List[Locator] = []
+        for i in range(count):
+            f_el = file_inputs.nth(i)
+            try:
+                f_hint = _get_field_hint(page, f_el).lower()
+                if "cover" in f_hint or "autofill" in f_hint:
+                    continue
+                targets.append(f_el)
+            except Exception:
+                continue
+        if not targets and count > 0:
+            for i in range(count):
+                f_el = file_inputs.nth(i)
+                try:
+                    if "cover" not in _get_field_hint(page, f_el).lower():
+                        targets.append(f_el)
+                except Exception:
+                    continue
+        uploaded_any = False
+        for f_el in targets:
+            try:
+                f_el.set_input_files(str(resume_pdf), timeout=3000)
+                uploaded_any = True
+            except Exception:
+                continue
+        if uploaded_any:
+            # Allow async resume parsers (Greenhouse/Ashby) to settle before filling fields
+            page.wait_for_timeout(2500)
+
+    _fill_text_inputs(page, job, profile)
+
     selects = page.locator("select:visible")
     for i in range(selects.count()):
         sel = selects.nth(i)
@@ -308,6 +364,7 @@ def _fill_generic_fields(page: Page, job: JobTarget, profile: CandidateProfile, 
 
     _fill_comboboxes(page, profile)
     _fill_radiogroups(page, profile)
+    _fill_text_inputs(page, job, profile)
 
     checkboxes = page.locator("input[type='checkbox']:visible")
     for i in range(checkboxes.count()):
@@ -318,7 +375,11 @@ def _fill_generic_fields(page: Page, job: JobTarget, profile: CandidateProfile, 
                 cb.uncheck(timeout=1500)
                 continue
             if not cb.is_checked(timeout=500):
-                if any(k in hint for k in ("agree", "consent", "privacy", "acknowledge", "terms", "certify", "notetaker", "process")) or cb.get_attribute("required", timeout=500) is not None:
+                if (
+                    any(k in hint for k in ("agree", "consent", "privacy", "acknowledge", "terms", "certify", "notetaker", "process"))
+                    or cb.get_attribute("required", timeout=500) is not None
+                    or cb.get_attribute("aria-required", timeout=500) == "true"
+                ):
                     cb.check(force=True, timeout=1500)
         except Exception:
             continue
@@ -326,6 +387,7 @@ def _fill_generic_fields(page: Page, job: JobTarget, profile: CandidateProfile, 
 
 def _click_submit(page: Page) -> bool:
     for sel in (
+        "#submit_app:visible",
         "#btn-submit:visible",
         "button[type='submit']:visible",
         "input[type='submit']:visible",
@@ -337,6 +399,7 @@ def _click_submit(page: Page) -> bool:
         loc = page.locator(sel)
         if loc.count() > 0:
             try:
+                loc.first.scroll_into_view_if_needed(timeout=2000)
                 loc.first.click(timeout=3000)
                 return True
             except Exception:
@@ -399,6 +462,28 @@ def _apply_linkedin_easy_apply(page: Page, job: JobTarget, profile: CandidatePro
             page.wait_for_timeout(1500)
         except Exception:
             pass
+
+    dlg_txt = ""
+    dlg = page.locator("[role='dialog']:visible")
+    if dlg.count() > 0:
+        try:
+            dlg_txt = dlg.first.inner_text(timeout=800).lower()
+        except Exception:
+            pass
+    if (
+        ("sign in" in dlg_txt and ("join now" in dlg_txt or "join linkedin" in dlg_txt or "continue with google" in dlg_txt))
+        or "sign in to apply" in dlg_txt
+    ):
+        return ApplicationResult(
+            job_id=job.job_id,
+            company=job.company,
+            role_title=job.role_title,
+            apply_url=job.apply_url,
+            ats_type="linkedin",
+            status="NEEDS_AUTH",
+            resume_used=resume_str,
+            error="LinkedIn Easy Apply prompted Sign in modal; re-run --linkedin-login.",
+        )
 
     for _step in range(12):
         _fill_generic_fields(page, job, profile, resume_pdf)
@@ -482,7 +567,12 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
         with sync_playwright() as p:
             launch_args = ["--disable-blink-features=AutomationControlled"]
             browser = None
-            if job.ats_type == "linkedin" and CHROME_PROFILE_DIR.exists():
+            use_chrome_profile = (
+                job.ats_type == "linkedin"
+                and CHROME_PROFILE_DIR.exists()
+                and chrome_profile_has_li_at(CHROME_PROFILE_DIR)
+            )
+            if use_chrome_profile:
                 if is_chrome_profile_locked(CHROME_PROFILE_DIR):
                     return ApplicationResult(
                         job_id=job.job_id,
@@ -505,18 +595,46 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                 page = context.pages[0] if context.pages else context.new_page()
             else:
                 try:
-                    browser = p.chromium.launch(headless=headless, args=launch_args)
-                except Exception:
                     browser = p.chromium.launch(channel="chrome", headless=headless, args=launch_args)
-                ctx_kwargs: Dict[str, Any] = {"viewport": {"width": 1280, "height": 900}}
+                except Exception:
+                    browser = p.chromium.launch(headless=headless, args=launch_args)
+                ctx_kwargs: Dict[str, Any] = {
+                    "viewport": {"width": 1280, "height": 900},
+                    "user_agent": CLEAN_USER_AGENT,
+                }
                 if job.ats_type == "linkedin" and LINKEDIN_STATE_PATH.exists():
                     ctx_kwargs["storage_state"] = str(LINKEDIN_STATE_PATH)
                 context = browser.new_context(**ctx_kwargs)
                 page = context.new_page()
+            apply_stealth(context)
 
             page.set_default_timeout(timeout_ms)
-            page.goto(job.apply_url, wait_until="domcontentloaded")
-            page.wait_for_timeout(1800)
+            wait_mode = "commit" if job.ats_type == "lever" else "domcontentloaded"
+            page.goto(job.apply_url, wait_until=wait_mode, timeout=max(timeout_ms, 20000))
+            try:
+                page.wait_for_selector(
+                    "input, textarea, select, button[type='submit'], #submit_app, #btn-submit, iframe[src*='greenhouse.io/embed'], button.jobs-apply-button",
+                    timeout=8000,
+                )
+            except Exception:
+                pass
+            page.wait_for_timeout(800)
+
+            # Embedded Greenhouse forms (e.g. Databricks): follow iframe src directly
+            if (
+                job.ats_type != "linkedin"
+                and page.locator("input[type='file'], input[type='email'], input[name*='email' i], input[name*='name' i]").count() == 0
+            ):
+                gh_iframe = page.locator("iframe[src*='greenhouse.io/embed'], iframe[src*='boards.greenhouse.io']")
+                if gh_iframe.count() > 0:
+                    iframe_src = gh_iframe.first.get_attribute("src")
+                    if iframe_src:
+                        page.goto(iframe_src, wait_until="domcontentloaded", timeout=max(timeout_ms, 15000))
+                        try:
+                            page.wait_for_selector("input, textarea, button[type='submit'], #submit_app", timeout=7000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(600)
 
             if _page_has_blocking_captcha(page):
                 context.close()
@@ -541,13 +659,26 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                 return res
 
             if page.locator("input[type='file'], input[type='email'], input[name*='email' i]").count() == 0:
-                apply_btn = page.locator("a:has-text('Apply'):visible, button:has-text('Apply'):visible")
+                apply_btn = page.locator(
+                    "a:has-text('Apply for this job'):visible, button:has-text('Apply for this job'):visible, "
+                    "a:has-text('Apply now'):visible, button:has-text('Apply now'):visible, "
+                    "a:has-text('Apply'):visible, button:has-text('Apply'):visible"
+                )
                 if apply_btn.count() > 0:
                     try:
                         apply_btn.first.click(timeout=3000)
-                        page.wait_for_timeout(1500)
+                        page.wait_for_timeout(2000)
                     except Exception:
                         pass
+                gh_iframe = page.locator("iframe[src*='greenhouse.io/embed'], iframe[src*='boards.greenhouse.io']")
+                if page.locator("input[type='file'], input[type='email'], input[name*='email' i]").count() == 0 and gh_iframe.count() > 0:
+                    iframe_src = gh_iframe.first.get_attribute("src")
+                    if iframe_src:
+                        page.goto(iframe_src, wait_until="domcontentloaded", timeout=max(timeout_ms, 15000))
+                        try:
+                            page.wait_for_selector("input, textarea, button[type='submit'], #submit_app", timeout=7000)
+                        except Exception:
+                            pass
 
             _fill_generic_fields(page, job, profile, resume_pdf)
 
@@ -617,6 +748,18 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                     resume_used=resume_str,
                 )
 
+            err_detail = ""
+            try:
+                err_locs = page.locator(
+                    "[aria-invalid='true'], .field-error:visible, .error-message:visible, "
+                    ".ashby-application-form-error:visible, [role='alert']:visible"
+                )
+                if err_locs.count() > 0:
+                    err_detail = " | ".join(
+                        t.strip() for t in err_locs.all_inner_texts()[:3] if t and t.strip()
+                    )[:180]
+            except Exception:
+                pass
             context.close()
             if browser:
                 browser.close()
@@ -628,7 +771,7 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                 ats_type=job.ats_type,
                 status="FORM_INCOMPLETE",
                 resume_used=resume_str,
-                error="Submit clicked but no confirmation message detected.",
+                error=f"Submit clicked but no confirmation message detected.{f' Validation: {err_detail}' if err_detail else ''}",
             )
     except Exception as exc:
         return ApplicationResult(

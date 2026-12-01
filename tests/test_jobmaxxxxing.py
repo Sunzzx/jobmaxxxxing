@@ -10,8 +10,9 @@ import unittest
 from pathlib import Path
 
 from jobmaxxxxing.applicator import apply_to_job
+from jobmaxxxxing.cli import _should_skip_seen
 from jobmaxxxxing.profile import CandidateProfile, select_resume_pdf
-from jobmaxxxxing.solver import answer_text_question, choose_option
+from jobmaxxxxing.solver import _is_error_response, answer_text_question, choose_option
 from jobmaxxxxing.sources import (
     CHROME_PERSISTENT_IGNORE_ARGS,
     JobTarget,
@@ -71,6 +72,53 @@ class TestJobmaxxxxing(unittest.TestCase):
         self.assertEqual(choose_option("Country", ["United States +1", "British Indian Ocean Territory +246", "India +91"], p), 2)
         self.assertEqual(choose_option("Gender", ["Male", "Female", "Decline to self-identify"], p), 2)
         self.assertEqual(choose_option("Are you legally authorized to work?", ["Select", "Yes", "No"], p), 1)
+        self.assertEqual(answer_text_question("Name _systemfield_name", p), p.full_name)
+        self.assertEqual(answer_text_question("X Profile", p), "https://x.com/its_ayu5")
+        self.assertTrue(_is_error_response("Model 'gemini-3.8-flash' isn't available on Google Antigravity"))
+        self.assertFalse(_is_error_response("Immediate — no corporate notice clock."))
+
+    def test_seen_retry_policy(self):
+        import datetime
+        now = datetime.datetime.now().astimezone()
+        self.assertTrue(_should_skip_seen({"status": "APPLIED", "checked_at": now.isoformat()}, now))
+        self.assertFalse(_should_skip_seen({"status": "NEEDS_AUTH", "checked_at": now.isoformat()}, now))
+        old = (now - datetime.timedelta(hours=13)).isoformat()
+        self.assertFalse(_should_skip_seen({"status": "FORM_INCOMPLETE", "checked_at": old}, now))
+        self.assertTrue(_should_skip_seen({"status": "FORM_INCOMPLETE", "checked_at": now.isoformat()}, now))
+
+    def test_ashby_multi_file_upload_and_iframe_embed(self):
+        ashby_html = """<!doctype html><html><body>
+          <form onsubmit="event.preventDefault(); if(document.getElementById('_systemfield_resume').files.length===1 && document.getElementById('_systemfield_name').value==='Ayush Kandwal'){document.body.innerHTML='<h2>Thank you for applying!</h2>';}">
+            <label for="autofill">Autofill from resume</label>
+            <input id="autofill" type="file" />
+            <label for="_systemfield_name">Name</label>
+            <input id="_systemfield_name" name="_systemfield_name" type="text" required />
+            <label for="_systemfield_email">Email</label>
+            <input id="_systemfield_email" name="_systemfield_email" type="email" required />
+            <label for="_systemfield_resume">Resume</label>
+            <input id="_systemfield_resume" name="_systemfield_resume" type="file" required />
+            <button type="submit">Submit Application</button>
+          </form></body></html>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "ashby.html").write_text(ashby_html, encoding="utf-8")
+            embed_html = f"""<!doctype html><html><body>
+              <iframe src="https://boards.greenhouse.io/embed/job_app?x=1"></iframe>
+              </body></html>"""
+            class Handler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=tmp, **kwargs)
+                def log_message(self, *args):
+                    pass
+            with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    job = JobTarget("t-ashby", "Supabase", "AI Engineer", f"http://127.0.0.1:{port}/ashby.html", "ashby", "test")
+                    res = apply_to_job(job, CandidateProfile.load(), headless=True)
+                    self.assertEqual(res.status, "APPLIED", msg=res.error)
+                finally:
+                    httpd.shutdown()
 
     def test_resume_selection(self):
         pdf = select_resume_pdf("Quantitative Researcher & ML Engineer", "pytorch python")
