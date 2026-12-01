@@ -1,32 +1,62 @@
-"""Live job & direct ATS URL discovery across Greenhouse, Lever, Ashby, and RemoteOK."""
+"""Live multi-platform job & direct ATS discovery (LinkedIn Easy Apply, Greenhouse, Lever, Ashby, RemoteOK)."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
+import os
+import re
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Set
 
-ROLE_KEYWORDS = (
-    "ai", "machine learning", "ml", "deep learning", "research", "quant",
-    "data scientist", "software engineer", "backend", "full stack", "fullstack",
-    "llm", "nlp", "computer vision", "python", "systems", "engineer", "intern",
+HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
+LINKEDIN_STATE_PATH = HERMES_DIR / "state" / "jobmaxxxxing_linkedin_state.json"
+CHROME_PROFILE_DIR = HERMES_DIR / "state" / "jobmaxxxxing_chrome_profile"
+
+INCLUDE_RE = re.compile(
+    r"\b("
+    r"software|swe|backend|front[- ]?end|full[- ]?stack|fullstack|"
+    r"machine learning|ml|deep learning|ai engineer|ai researcher|applied scientist|"
+    r"research scientist|research engineer|quantitative|quant|data scientist|"
+    r"llm|nlp|computer vision|python|systems engineer|distributed systems|"
+    r"platform engineer|infrastructure engineer|mlops|intern"
+    r")\b",
+    re.IGNORECASE,
 )
 
-# Public Greenhouse, Lever, and Ashby boards with direct ATS application forms
+EXCLUDE_RE = re.compile(
+    r"\b("
+    r"account executive|sales|recruiter|recruiting|talent|accounting|accountant|"
+    r"counsel|legal|attorney|marketing|policy|communications|pr\b|hr\b|people partner|"
+    r"designer|ux|ui\/ux|product manager|product lead|executive assistant|"
+    r"controller|tax|payroll|compliance|support specialist|customer success|"
+    r"nurse|physician|therapist|electrician|mechanic|driver"
+    r")\b",
+    re.IGNORECASE,
+)
+
 GREENHOUSE_BOARDS = [
-    "anthropic", "scaleai", "databricks", "togetherai", "perplexityai",
-    "modal", "cohere", "runwayml", "weightsandbiases", "figma",
+    "togetherai", "scaleai", "databricks", "anthropic",
     "stripe", "discord", "cloudflare", "gitlab",
 ]
 
 LEVER_BOARDS = [
-    "mistral", "palantir", "shieldai", "spotify", "netflix",
+    "palantir", "spotify", "zoox", "rigetti",
 ]
 
 ASHBY_BOARDS = [
-    "openai", "perplexity", "harvey", "cursor", "linear", "vercel", "supabase",
+    "linear", "supabase", "ramp", "perplexity",
+    "openai", "harvey", "elevenlabs", "notion",
+]
+
+LINKEDIN_SEARCH_QUERIES = [
+    "Machine Learning Engineer",
+    "Software Engineer Python",
+    "AI Engineer",
 ]
 
 
@@ -61,12 +91,16 @@ def make_job_id(company: str, role_title: str, apply_url: str) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _matches_target_role(title: str) -> bool:
-    t = title.lower()
-    return any(kw in t for kw in ROLE_KEYWORDS)
+def matches_target_role(title: str) -> bool:
+    t = (title or "").strip()
+    if not t:
+        return False
+    if EXCLUDE_RE.search(t):
+        return False
+    return bool(INCLUDE_RE.search(t))
 
 
-def _fetch_json(url: str, timeout: int = 10) -> Any:
+def _fetch_json(url: str, timeout: int = 8) -> Any:
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
@@ -75,135 +109,213 @@ def _fetch_json(url: str, timeout: int = 10) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_greenhouse_jobs(boards: List[str] | None = None, limit_per_board: int = 5) -> List[JobTarget]:
-    targets: List[JobTarget] = []
-    for slug in (boards or GREENHOUSE_BOARDS):
-        try:
-            data = _fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
-            count = 0
-            for item in data.get("jobs", []):
-                title = str(item.get("title", "")).strip()
-                url = str(item.get("absolute_url", "")).strip()
-                if not title or not url or not _matches_target_role(title):
-                    continue
-                loc = str((item.get("location") or {}).get("name", ""))
-                targets.append(JobTarget(
-                    job_id=make_job_id(slug, title, url),
-                    company=slug,
-                    role_title=title,
-                    apply_url=url,
-                    ats_type="greenhouse",
-                    source="greenhouse_api",
-                    location=loc,
-                ))
-                count += 1
-                if count >= limit_per_board:
-                    break
-        except Exception:
-            continue
-    return targets
-
-
-def fetch_lever_jobs(boards: List[str] | None = None, limit_per_board: int = 5) -> List[JobTarget]:
-    targets: List[JobTarget] = []
-    for slug in (boards or LEVER_BOARDS):
-        try:
-            items = _fetch_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
-            if not isinstance(items, list):
+def _fetch_one_gh(slug: str, limit: int) -> List[JobTarget]:
+    out: List[JobTarget] = []
+    try:
+        data = _fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
+        for item in data.get("jobs", []):
+            title = str(item.get("title", "")).strip()
+            url = str(item.get("absolute_url", "")).strip()
+            if not title or not url or not matches_target_role(title):
                 continue
-            count = 0
-            for item in items:
-                title = str(item.get("text", "")).strip()
-                url = str(item.get("applyUrl") or item.get("hostedUrl") or "").strip()
-                if not title or not url or not _matches_target_role(title):
-                    continue
-                loc = str((item.get("categories") or {}).get("location", ""))
-                targets.append(JobTarget(
-                    job_id=make_job_id(slug, title, url),
-                    company=slug,
-                    role_title=title,
-                    apply_url=url,
-                    ats_type="lever",
-                    source="lever_api",
-                    location=loc,
-                    description=str(item.get("descriptionPlain", ""))[:1000],
-                ))
-                count += 1
-                if count >= limit_per_board:
-                    break
-        except Exception:
-            continue
-    return targets
+            loc = str((item.get("location") or {}).get("name", ""))
+            out.append(JobTarget(make_job_id(slug, title, url), slug, title, url, "greenhouse", "greenhouse_api", location=loc))
+            if len(out) >= limit:
+                break
+    except Exception:
+        pass
+    return out
 
 
-def fetch_ashby_jobs(boards: List[str] | None = None, limit_per_board: int = 5) -> List[JobTarget]:
+def fetch_greenhouse_jobs(boards: List[str] | None = None, limit_per_board: int = 4) -> List[JobTarget]:
     targets: List[JobTarget] = []
-    for slug in (boards or ASHBY_BOARDS):
-        try:
-            data = _fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
-            count = 0
-            for item in data.get("jobs", []):
-                title = str(item.get("title", "")).strip()
-                url = str(item.get("applyUrl") or item.get("jobUrl") or "").strip()
-                if not title or not url or not _matches_target_role(title):
-                    continue
-                loc = str(item.get("location", ""))
-                targets.append(JobTarget(
-                    job_id=make_job_id(slug, title, url),
-                    company=slug,
-                    role_title=title,
-                    apply_url=url,
-                    ats_type="ashby",
-                    source="ashby_api",
-                    location=loc,
-                ))
-                count += 1
-                if count >= limit_per_board:
-                    break
-        except Exception:
-            continue
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(lambda s: _fetch_one_gh(s, limit_per_board), boards or GREENHOUSE_BOARDS):
+            targets.extend(res)
     return targets
 
 
-def fetch_remoteok_jobs(limit: int = 20) -> List[JobTarget]:
+def _fetch_one_lever(slug: str, limit: int) -> List[JobTarget]:
+    out: List[JobTarget] = []
+    try:
+        items = _fetch_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
+        if not isinstance(items, list):
+            return out
+        for item in items:
+            title = str(item.get("text", "")).strip()
+            url = str(item.get("applyUrl") or item.get("hostedUrl") or "").strip()
+            if not title or not url or not matches_target_role(title):
+                continue
+            loc = str((item.get("categories") or {}).get("location", ""))
+            out.append(JobTarget(make_job_id(slug, title, url), slug, title, url, "lever", "lever_api", location=loc, description=str(item.get("descriptionPlain", ""))[:1000]))
+            if len(out) >= limit:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def fetch_lever_jobs(boards: List[str] | None = None, limit_per_board: int = 4) -> List[JobTarget]:
+    targets: List[JobTarget] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for res in ex.map(lambda s: _fetch_one_lever(s, limit_per_board), boards or LEVER_BOARDS):
+            targets.extend(res)
+    return targets
+
+
+def _fetch_one_ashby(slug: str, limit: int) -> List[JobTarget]:
+    out: List[JobTarget] = []
+    try:
+        data = _fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+        for item in data.get("jobs", []):
+            title = str(item.get("title", "")).strip()
+            url = str(item.get("applyUrl") or item.get("jobUrl") or "").strip()
+            if not title or not url or not matches_target_role(title):
+                continue
+            loc = str(item.get("location", ""))
+            out.append(JobTarget(make_job_id(slug, title, url), slug, title, url, "ashby", "ashby_api", location=loc))
+            if len(out) >= limit:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def fetch_ashby_jobs(boards: List[str] | None = None, limit_per_board: int = 4) -> List[JobTarget]:
+    targets: List[JobTarget] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(lambda s: _fetch_one_ashby(s, limit_per_board), boards or ASHBY_BOARDS):
+            targets.extend(res)
+    return targets
+
+
+def fetch_linkedin_easy_apply_jobs(queries: List[str] | None = None, max_jobs: int = 12) -> List[JobTarget]:
+    """Search LinkedIn Easy Apply (f_AL=true) using persistent Chrome profile or saved storage_state."""
+    if not CHROME_PROFILE_DIR.exists() and not LINKEDIN_STATE_PATH.exists():
+        return []
+    targets: List[JobTarget] = []
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            launch_args = ["--disable-blink-features=AutomationControlled"]
+            if CHROME_PROFILE_DIR.exists():
+                ctx = p.chromium.launch_persistent_context(
+                    str(CHROME_PROFILE_DIR),
+                    channel="chrome",
+                    headless=True,
+                    ignore_default_args=["--enable-automation"],
+                    args=launch_args,
+                    viewport={"width": 1280, "height": 900},
+                )
+                browser = None
+            else:
+                browser = p.chromium.launch(headless=True, args=launch_args)
+                ctx = browser.new_context(
+                    storage_state=str(LINKEDIN_STATE_PATH),
+                    viewport={"width": 1280, "height": 900},
+                )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.set_default_timeout(12000)
+
+            seen_urls: Set[str] = set()
+            for kw in (queries or LINKEDIN_SEARCH_QUERIES[:2]):
+                if len(targets) >= max_jobs:
+                    break
+                search_url = (
+                    "https://www.linkedin.com/jobs/search/?"
+                    + urllib.parse.urlencode({"keywords": kw, "f_AL": "true", "f_TPR": "r604800", "sortBy": "DD"})
+                )
+                try:
+                    page.goto(search_url, wait_until="domcontentloaded")
+                    page.wait_for_timeout(2000)
+                    if "/login" in page.url:
+                        break
+                    page.evaluate("""() => {
+                        const pane = document.querySelector('.jobs-search-results-list, .scaffold-layout__list > div');
+                        if (pane) pane.scrollTop = pane.scrollHeight;
+                    }""")
+                    page.wait_for_timeout(800)
+                    cards = page.evaluate("""() => {
+                        const out = [];
+                        for (const a of document.querySelectorAll('a[href*="/jobs/view/"]')) {
+                            const href = a.href.split('?')[0];
+                            const card = a.closest('li, div[data-job-id], .job-card-container') || a.parentElement;
+                            const lines = (card ? card.innerText : a.innerText).split('\\n').map(s => s.trim()).filter(Boolean);
+                            out.push({url: href, title: (a.innerText || lines[0] || '').trim(), lines: lines.slice(0, 4)});
+                        }
+                        return out;
+                    }""")
+                    for c in cards:
+                        u = c.get("url", "")
+                        if not u or u in seen_urls:
+                            continue
+                        seen_urls.add(u)
+                        title = c.get("title") or (c.get("lines") or [""])[0]
+                        lines = [l for l in (c.get("lines") or []) if l != title]
+                        company = lines[0] if lines else "LinkedIn Employer"
+                        if not title or not matches_target_role(title):
+                            continue
+                        targets.append(JobTarget(make_job_id(company, title, u), company, title, u, "linkedin", "linkedin_easy_apply"))
+                        if len(targets) >= max_jobs:
+                            break
+                except Exception:
+                    continue
+            ctx.close()
+            if browser:
+                browser.close()
+    except Exception:
+        pass
+    return targets
+
+
+def fetch_remoteok_ats_jobs(limit: int = 30) -> List[JobTarget]:
+    """Pull only direct ATS apply_url entries from RemoteOK (avoid listing wrapper pages)."""
     targets: List[JobTarget] = []
     try:
         data = _fetch_json("https://remoteok.com/api")
         for item in data[1 : limit + 1]:
             title = str(item.get("position", "")).strip()
             company = str(item.get("company", "")).strip()
-            url = str(item.get("apply_url") or item.get("url") or "").strip()
-            if not title or not company or not url or not _matches_target_role(title):
+            url = str(item.get("apply_url") or "").strip()
+            if not title or not company or not url or "remoteok.com" in url.lower() or not matches_target_role(title):
                 continue
-            targets.append(JobTarget(
-                job_id=make_job_id(company, title, url),
-                company=company,
-                role_title=title,
-                apply_url=url,
-                ats_type=detect_ats_type(url),
-                source="remoteok_api",
-                description=str(item.get("description", ""))[:1000],
-            ))
+            ats = detect_ats_type(url)
+            if ats == "generic":
+                continue
+            targets.append(JobTarget(make_job_id(company, title, url), company, title, url, ats, "remoteok_ats", description=str(item.get("description", ""))[:1000]))
     except Exception:
         pass
     return targets
 
 
-def discover_live_jobs(seen_ids: Set[str], max_results: int = 40) -> List[JobTarget]:
-    """Gather live jobs across direct ATS boards + RemoteOK, excluding already-seen IDs."""
-    pool: List[JobTarget] = []
-    pool.extend(fetch_greenhouse_jobs(limit_per_board=3))
-    pool.extend(fetch_lever_jobs(limit_per_board=3))
-    pool.extend(fetch_ashby_jobs(limit_per_board=3))
-    pool.extend(fetch_remoteok_jobs(limit=25))
+def discover_live_jobs(seen_ids: Set[str], max_results: int = 40, include_linkedin: bool = True) -> List[JobTarget]:
+    """Gather live jobs across Ashby, Lever, Greenhouse, LinkedIn Easy Apply, and RemoteOK in balanced round-robin."""
+    buckets: List[List[JobTarget]] = []
+    if include_linkedin:
+        buckets.append(fetch_linkedin_easy_apply_jobs(max_jobs=12))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        f_ashby = ex.submit(fetch_ashby_jobs, None, 3)
+        f_lever = ex.submit(fetch_lever_jobs, None, 3)
+        f_gh = ex.submit(fetch_greenhouse_jobs, None, 3)
+        f_rok = ex.submit(fetch_remoteok_ats_jobs, 30)
+        buckets.extend([f_ashby.result(), f_lever.result(), f_gh.result(), f_rok.result()])
 
     deduped: List[JobTarget] = []
     local_seen: Set[str] = set(seen_ids)
-    for job in pool:
-        if job.job_id in local_seen:
-            continue
-        local_seen.add(job.job_id)
-        deduped.append(job)
-        if len(deduped) >= max_results:
+    idx = 0
+    while len(deduped) < max_results:
+        progressed = False
+        for bucket in buckets:
+            if idx < len(bucket):
+                progressed = True
+                job = bucket[idx]
+                if job.job_id not in local_seen:
+                    local_seen.add(job.job_id)
+                    deduped.append(job)
+                    if len(deduped) >= max_results:
+                        break
+        if not progressed:
             break
+        idx += 1
     return deduped

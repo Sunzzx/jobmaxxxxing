@@ -10,9 +10,9 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
-from jobmaxxxxing.applicator import LINKEDIN_STATE_PATH, ApplicationResult, apply_to_job
+from jobmaxxxxing.applicator import ApplicationResult, apply_to_job
 from jobmaxxxxing.profile import CandidateProfile
-from jobmaxxxxing.sources import discover_live_jobs
+from jobmaxxxxing.sources import CHROME_PROFILE_DIR, LINKEDIN_STATE_PATH, discover_live_jobs
 
 HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 STATE_DIR = HERMES_DIR / "state"
@@ -40,6 +40,7 @@ def _interactive_linkedin_login() -> int:
     import time
     from playwright.sync_api import sync_playwright
 
+    CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     LINKEDIN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
         launch_kwargs = {
@@ -48,11 +49,10 @@ def _interactive_linkedin_login() -> int:
             "args": ["--disable-blink-features=AutomationControlled"],
         }
         try:
-            browser = p.chromium.launch(channel="chrome", **launch_kwargs)
+            ctx = p.chromium.launch_persistent_context(str(CHROME_PROFILE_DIR), channel="chrome", **launch_kwargs)
         except Exception:
-            browser = p.chromium.launch(**launch_kwargs)
-        ctx = browser.new_context()
-        page = ctx.new_page()
+            ctx = p.chromium.launch_persistent_context(str(CHROME_PROFILE_DIR), **launch_kwargs)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto("https://www.linkedin.com/login")
         print("Waiting up to 180s for LinkedIn login in the opened browser window...")
         deadline = time.time() + 180
@@ -64,16 +64,16 @@ def _interactive_linkedin_login() -> int:
                 break
             time.sleep(1.5)
         if not logged_in:
-            browser.close()
+            ctx.close()
             print("Timed out waiting for LinkedIn login.")
             return 1
         ctx.storage_state(path=str(LINKEDIN_STATE_PATH))
-        browser.close()
-    print(f"Saved LinkedIn session to {LINKEDIN_STATE_PATH}")
+        ctx.close()
+    print(f"Saved persistent Chrome LinkedIn session to {CHROME_PROFILE_DIR}")
     return 0
 
 
-def run_jobmaxxxxing(max_apply: int = 5, max_attempts: int = 12, dry_run: bool = False) -> int:
+def run_jobmaxxxxing(max_apply: int = 10, max_attempts: int = 30, dry_run: bool = False) -> int:
     profile = CandidateProfile.load()
     ledger = _load_list(LEDGER_PATH)
     seen_data = _load_list(SEEN_PATH)
@@ -136,8 +136,8 @@ def run_jobmaxxxxing(max_apply: int = 5, max_attempts: int = 12, dry_run: bool =
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="jobmaxxxxing — real-time ATS job application bot")
-    parser.add_argument("--max-apply", type=int, default=5, help="Max verified applications per run")
-    parser.add_argument("--max-attempts", type=int, default=12, help="Max ATS forms to attempt per run")
+    parser.add_argument("--max-apply", type=int, default=10, help="Max verified applications per run")
+    parser.add_argument("--max-attempts", type=int, default=30, help="Max ATS forms to attempt per run")
     parser.add_argument("--dry-run", action="store_true", help="List live ATS targets without submitting")
     parser.add_argument("--linkedin-login", action="store_true", help="Open browser to save LinkedIn session")
     args = parser.parse_args()
