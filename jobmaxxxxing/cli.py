@@ -37,16 +37,31 @@ def _save_json(path: Path, data: Any) -> None:
 
 
 def _interactive_linkedin_login() -> int:
+    import time
     from playwright.sync_api import sync_playwright
 
     LINKEDIN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
+        try:
+            browser = p.chromium.launch(headless=False)
+        except Exception:
+            browser = p.chromium.launch(channel="chrome", headless=False)
         ctx = browser.new_context()
         page = ctx.new_page()
         page.goto("https://www.linkedin.com/login")
-        print("Log into LinkedIn in the opened browser window, then press Enter here...")
-        input()
+        print("Waiting up to 180s for LinkedIn login in the opened browser window...")
+        deadline = time.time() + 180
+        logged_in = False
+        while time.time() < deadline:
+            cookies = ctx.cookies("https://www.linkedin.com")
+            if any(c.get("name") == "li_at" and c.get("value") for c in cookies):
+                logged_in = True
+                break
+            time.sleep(1.5)
+        if not logged_in:
+            browser.close()
+            print("Timed out waiting for LinkedIn login.")
+            return 1
         ctx.storage_state(path=str(LINKEDIN_STATE_PATH))
         browser.close()
     print(f"Saved LinkedIn session to {LINKEDIN_STATE_PATH}")
