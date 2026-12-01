@@ -11,7 +11,13 @@ from playwright.sync_api import Locator, Page, sync_playwright
 
 from jobmaxxxxing.profile import CandidateProfile, select_resume_pdf
 from jobmaxxxxing.solver import answer_text_question, choose_option
-from jobmaxxxxing.sources import CHROME_PROFILE_DIR, LINKEDIN_STATE_PATH, JobTarget
+from jobmaxxxxing.sources import (
+    CHROME_PERSISTENT_IGNORE_ARGS,
+    CHROME_PROFILE_DIR,
+    LINKEDIN_STATE_PATH,
+    JobTarget,
+    is_chrome_profile_locked,
+)
 
 HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 RECEIPTS_DIR = HERMES_DIR / "state" / "receipts"
@@ -477,11 +483,22 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
             launch_args = ["--disable-blink-features=AutomationControlled"]
             browser = None
             if job.ats_type == "linkedin" and CHROME_PROFILE_DIR.exists():
+                if is_chrome_profile_locked(CHROME_PROFILE_DIR):
+                    return ApplicationResult(
+                        job_id=job.job_id,
+                        company=job.company,
+                        role_title=job.role_title,
+                        apply_url=job.apply_url,
+                        ats_type=job.ats_type,
+                        status="NEEDS_AUTH",
+                        resume_used=resume_str,
+                        error="LinkedIn login Chrome window is still open; quit that window (Cmd+Q) after signing in.",
+                    )
                 context = p.chromium.launch_persistent_context(
                     str(CHROME_PROFILE_DIR),
                     channel="chrome",
                     headless=headless,
-                    ignore_default_args=["--enable-automation"],
+                    ignore_default_args=CHROME_PERSISTENT_IGNORE_ARGS,
                     args=launch_args,
                     viewport={"width": 1280, "height": 900},
                 )

@@ -12,7 +12,13 @@ from pathlib import Path
 from jobmaxxxxing.applicator import apply_to_job
 from jobmaxxxxing.profile import CandidateProfile, select_resume_pdf
 from jobmaxxxxing.solver import answer_text_question, choose_option
-from jobmaxxxxing.sources import JobTarget, detect_ats_type, matches_target_role
+from jobmaxxxxing.sources import (
+    CHROME_PERSISTENT_IGNORE_ARGS,
+    JobTarget,
+    detect_ats_type,
+    is_chrome_profile_locked,
+    matches_target_role,
+)
 
 MOCK_ATS_HTML = """<!doctype html>
 <html><body>
@@ -70,6 +76,21 @@ class TestJobmaxxxxing(unittest.TestCase):
         pdf = select_resume_pdf("Quantitative Researcher & ML Engineer", "pytorch python")
         self.assertIsNotNone(pdf)
         self.assertTrue(pdf.exists())
+
+    def test_chrome_profile_lock_helper(self):
+        import os
+
+        self.assertIn("--use-mock-keychain", CHROME_PERSISTENT_IGNORE_ARGS)
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp)
+            self.assertFalse(is_chrome_profile_locked(pdir))
+            lock = pdir / "SingletonLock"
+            os.symlink(f"localhost-{os.getpid()}", lock)
+            self.assertTrue(is_chrome_profile_locked(pdir))
+            lock.unlink()
+            os.symlink("localhost-99999999", lock)
+            self.assertFalse(is_chrome_profile_locked(pdir))
+            self.assertFalse(lock.is_symlink())
 
     def test_playwright_real_form_submission(self):
         with tempfile.TemporaryDirectory() as tmp:

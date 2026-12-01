@@ -12,7 +12,13 @@ from typing import Any, Dict, List, Set
 
 from jobmaxxxxing.applicator import ApplicationResult, apply_to_job
 from jobmaxxxxing.profile import CandidateProfile
-from jobmaxxxxing.sources import CHROME_PROFILE_DIR, LINKEDIN_STATE_PATH, discover_live_jobs
+from jobmaxxxxing.sources import (
+    CHROME_PERSISTENT_IGNORE_ARGS,
+    CHROME_PROFILE_DIR,
+    LINKEDIN_STATE_PATH,
+    discover_live_jobs,
+    is_chrome_profile_locked,
+)
 
 HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 STATE_DIR = HERMES_DIR / "state"
@@ -37,15 +43,45 @@ def _save_json(path: Path, data: Any) -> None:
 
 
 def _interactive_linkedin_login() -> int:
+    import shutil
+    import subprocess
     import time
-    from playwright.sync_api import sync_playwright
 
     CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     LINKEDIN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if is_chrome_profile_locked(CHROME_PROFILE_DIR):
+        print(f"Chrome login window for {CHROME_PROFILE_DIR} is already open. Finish signing in there, then quit it (Cmd+Q).")
+        return 0
+
+    mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    chrome_bin = str(mac_chrome) if mac_chrome.exists() else (
+        shutil.which("google-chrome") or shutil.which("chromium")
+    )
+    if chrome_bin:
+        # Launch stock Chrome with ZERO Playwright/CDP flags so Google OAuth
+        # ("Continue with Google") never rejects it as an insecure/automated browser.
+        proc = subprocess.Popen([
+            chrome_bin,
+            f"--user-data-dir={CHROME_PROFILE_DIR}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "https://www.linkedin.com/login",
+        ])
+        print(
+            f"Opened stock Google Chrome (PID {proc.pid}) with profile {CHROME_PROFILE_DIR}.\n"
+            "Sign into LinkedIn (including Continue with Google), then quit that Chrome window (Cmd+Q).",
+            flush=True,
+        )
+        proc.wait()
+        print(f"Saved persistent Chrome LinkedIn profile at {CHROME_PROFILE_DIR}")
+        return 0
+
+    from playwright.sync_api import sync_playwright
+
     with sync_playwright() as p:
         launch_kwargs = {
             "headless": False,
-            "ignore_default_args": ["--enable-automation"],
+            "ignore_default_args": CHROME_PERSISTENT_IGNORE_ARGS,
             "args": ["--disable-blink-features=AutomationControlled"],
         }
         try:

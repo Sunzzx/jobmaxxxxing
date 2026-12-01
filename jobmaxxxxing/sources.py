@@ -16,6 +16,28 @@ from typing import Any, Dict, List, Set
 HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 LINKEDIN_STATE_PATH = HERMES_DIR / "state" / "jobmaxxxxing_linkedin_state.json"
 CHROME_PROFILE_DIR = HERMES_DIR / "state" / "jobmaxxxxing_chrome_profile"
+CHROME_PERSISTENT_IGNORE_ARGS = [
+    "--enable-automation",
+    "--password-store=basic",
+    "--use-mock-keychain",
+]
+
+
+def is_chrome_profile_locked(profile_dir: Path = CHROME_PROFILE_DIR) -> bool:
+    """Return True when an active Chrome process holds profile_dir's SingletonLock."""
+    lock_link = profile_dir / "SingletonLock"
+    if not lock_link.is_symlink():
+        return False
+    try:
+        pid_str = os.readlink(lock_link).rsplit("-", 1)[-1]
+        if pid_str.isdigit():
+            os.kill(int(pid_str), 0)
+            return True
+    except ProcessLookupError:
+        lock_link.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
 
 INCLUDE_RE = re.compile(
     r"\b("
@@ -200,11 +222,13 @@ def fetch_linkedin_easy_apply_jobs(queries: List[str] | None = None, max_jobs: i
         with sync_playwright() as p:
             launch_args = ["--disable-blink-features=AutomationControlled"]
             if CHROME_PROFILE_DIR.exists():
+                if is_chrome_profile_locked(CHROME_PROFILE_DIR):
+                    return []
                 ctx = p.chromium.launch_persistent_context(
                     str(CHROME_PROFILE_DIR),
                     channel="chrome",
                     headless=True,
-                    ignore_default_args=["--enable-automation"],
+                    ignore_default_args=CHROME_PERSISTENT_IGNORE_ARGS,
                     args=launch_args,
                     viewport={"width": 1280, "height": 900},
                 )
