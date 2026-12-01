@@ -28,7 +28,7 @@ class CandidateProfile:
     degree: str = "Bachelor of Science in Data Science and Applications"
     graduation_year: str = "2027"
     github: str = "https://github.com/Sunzzx"
-    linkedin: str = ""
+    linkedin: str = "https://www.linkedin.com/in/ayushkandwal/"
     portfolio: str = "https://github.com/Sunzzx"
     hackerone: str = "https://hackerone.com/sunzzx"
     work_authorized_india: bool = True
