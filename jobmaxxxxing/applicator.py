@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from playwright.sync_api import Locator, Page, sync_playwright
 
+from jobmaxxxxing.otp import fetch_greenhouse_security_code
 from jobmaxxxxing.profile import CandidateProfile, select_resume_pdf
 from jobmaxxxxing.solver import answer_text_question, choose_option
 from jobmaxxxxing.sources import (
@@ -56,6 +58,42 @@ class ApplicationResult:
     error: str = ""
 
 
+def _page_needs_email_verification(page: Page) -> bool:
+    """Detect Greenhouse's 8-character email security code challenge."""
+    try:
+        sec_input = page.locator("#security-input-0")
+        if sec_input.count() > 0 and sec_input.first.is_visible(timeout=500):
+            return True
+        body_lower = page.inner_text("body", timeout=1500).lower()
+        if "enter the 8-character code" in body_lower:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _fill_greenhouse_security_code(page: Page, code: str) -> bool:
+    """Fill Greenhouse's 8-character security code inputs (#security-input-0..7)."""
+    if not code or len(code) != 8:
+        return False
+    try:
+        second = page.locator("#security-input-1")
+        if second.count() > 0 and second.first.is_visible(timeout=500):
+            for idx, ch in enumerate(code):
+                inp = page.locator(f"#security-input-{idx}")
+                if inp.count() == 0:
+                    return False
+                inp.first.fill(ch, timeout=1500)
+            return True
+        first = page.locator("#security-input-0")
+        if first.count() > 0 and first.first.is_visible(timeout=500):
+            first.first.fill(code, timeout=1500)
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def _page_has_blocking_captcha(page: Page) -> bool:
     """Detect only real interactive CAPTCHA / human-verification gates, ignoring passive corner badges."""
     try:
@@ -67,18 +105,15 @@ def _page_has_blocking_captcha(page: Page) -> bool:
             "iframe[src*='hcaptcha'][title*='challenge' i]",
             "iframe[src*='turnstile']",
             "#challenge-form",
-            "#security-input-0",
         ):
             loc = page.locator(sel)
             if loc.count() > 0 and loc.first.is_visible(timeout=500):
-                if sel == "#security-input-0":
-                    return True
                 box = loc.first.bounding_box()
                 if box and box["width"] > 120 and box["height"] > 100:
                     return True
 
         body_lower = page.inner_text("body", timeout=1500).lower()
-        if "confirm you're a human" in body_lower or "enter the 8-character code" in body_lower:
+        if "confirm you're a human" in body_lower:
             return True
 
         form_inputs = page.locator("input:visible, textarea:visible, select:visible, input[type='file']").count()
@@ -680,6 +715,7 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                         except Exception:
                             pass
 
+            attempt_started_at = time.time()
             _fill_generic_fields(page, job, profile, resume_pdf)
 
             if _page_has_blocking_captcha(page):
@@ -728,6 +764,75 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                     resume_used=resume_str,
                     error="Interactive CAPTCHA / verification triggered on submit.",
                 )
+
+            if _page_needs_email_verification(page):
+                code, otp_status = fetch_greenhouse_security_code(
+                    job.company,
+                    since_epoch=attempt_started_at,
+                )
+                if not code or not _fill_greenhouse_security_code(page, code):
+                    context.close()
+                    if browser:
+                        browser.close()
+                    msg = (
+                        "Greenhouse emailed an 8-char verification code; set GMAIL_APP_PASSWORD in ~/.hermes/.env for background auto-completion."
+                        if otp_status == "no_email_reader_configured"
+                        else f"Greenhouse email verification code unavailable ({otp_status})."
+                    )
+                    return ApplicationResult(
+                        job_id=job.job_id,
+                        company=job.company,
+                        role_title=job.role_title,
+                        apply_url=job.apply_url,
+                        ats_type=job.ats_type,
+                        status="NEEDS_EMAIL_OTP",
+                        resume_used=resume_str,
+                        error=msg,
+                    )
+
+                if not _click_submit(page):
+                    context.close()
+                    if browser:
+                        browser.close()
+                    return ApplicationResult(
+                        job_id=job.job_id,
+                        company=job.company,
+                        role_title=job.role_title,
+                        apply_url=job.apply_url,
+                        ats_type=job.ats_type,
+                        status="FAILED",
+                        resume_used=resume_str,
+                        error="Submit button not found after entering Greenhouse security code.",
+                    )
+                page.wait_for_timeout(4500)
+                if _page_has_blocking_captcha(page):
+                    context.close()
+                    if browser:
+                        browser.close()
+                    return ApplicationResult(
+                        job_id=job.job_id,
+                        company=job.company,
+                        role_title=job.role_title,
+                        apply_url=job.apply_url,
+                        ats_type=job.ats_type,
+                        status="BLOCKED_CAPTCHA",
+                        resume_used=resume_str,
+                        error="Interactive CAPTCHA triggered after security code.",
+                    )
+                if _page_needs_email_verification(page):
+                    context.close()
+                    if browser:
+                        browser.close()
+                    return ApplicationResult(
+                        job_id=job.job_id,
+                        company=job.company,
+                        role_title=job.role_title,
+                        apply_url=job.apply_url,
+                        ats_type=job.ats_type,
+                        status="NEEDS_EMAIL_OTP",
+                        resume_used=resume_str,
+                        error="Submitted Greenhouse security code was rejected or expired.",
+                    )
 
             confirmation = _extract_confirmation(page)
             if confirmation:

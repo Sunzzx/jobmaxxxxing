@@ -171,6 +171,94 @@ class TestJobmaxxxxing(unittest.TestCase):
                 finally:
                     httpd.shutdown()
 
+    def test_parse_greenhouse_security_code_and_cli_parser(self):
+        from jobmaxxxxing.otp import _company_matches, _parse_gmail_cli_messages, parse_greenhouse_security_code
+
+        sample_cli = """
+--- Message 1 ---
+Subject: Security code for your application to Cloudflare
+From: Greenhouse <no-reply@us.greenhouse-mail.io>
+Date: Tue, 01 Dec 2026 14:53:32 +0000
+---
+<p>Copy and paste this code into the security code field on your application:</p>
+<h1>61009037</h1>
+<p>After you enter the code, resubmit your application.</p>
+"""
+        msgs = _parse_gmail_cli_messages(sample_cli)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["subject"], "Security code for your application to Cloudflare")
+        self.assertTrue(_company_matches("Cloudflare", msgs[0]["subject"], msgs[0]["body"]))
+        self.assertFalse(_company_matches("Anthropic", msgs[0]["subject"], msgs[0]["body"]))
+        self.assertEqual(parse_greenhouse_security_code(msgs[0]["body"]), "61009037")
+        self.assertEqual(parse_greenhouse_security_code("<h1>AB12CD34</h1>"), "AB12CD34")
+
+    def test_greenhouse_email_otp_auto_completion_and_missing_reader(self):
+        from unittest.mock import patch
+
+        otp_html = """<!doctype html><html><body>
+          <form id="app-form" onsubmit="event.preventDefault(); handleSubmit();">
+            <label for="first_name">First Name</label>
+            <input id="first_name" type="text" required />
+            <label for="email">Email</label>
+            <input id="email" type="email" required />
+            <div id="otp-box" style="display:none;">
+              <p>Enter the 8-character code sent to your email:</p>
+              <input id="security-input-0" maxlength="1" />
+              <input id="security-input-1" maxlength="1" />
+              <input id="security-input-2" maxlength="1" />
+              <input id="security-input-3" maxlength="1" />
+              <input id="security-input-4" maxlength="1" />
+              <input id="security-input-5" maxlength="1" />
+              <input id="security-input-6" maxlength="1" />
+              <input id="security-input-7" maxlength="1" />
+            </div>
+            <button type="submit">Submit Application</button>
+          </form>
+          <script>
+            let stage = 0;
+            function handleSubmit() {
+              if (stage === 0) {
+                stage = 1;
+                document.getElementById('otp-box').style.display = 'block';
+                return;
+              }
+              let code = '';
+              for (let i = 0; i < 8; i++) {
+                code += document.getElementById('security-input-' + i).value;
+              }
+              if (code === '61009037') {
+                document.body.innerHTML = '<h2>Thank you for applying!</h2>';
+              }
+            }
+          </script>
+        </body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "otp.html").write_text(otp_html, encoding="utf-8")
+
+            class Handler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=tmp, **kwargs)
+                def log_message(self, *args):
+                    pass
+
+            with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    job = JobTarget("t-otp-1", "Cloudflare", "AI Engineer", f"http://127.0.0.1:{port}/otp.html", "greenhouse", "test")
+                    with patch("jobmaxxxxing.applicator.fetch_greenhouse_security_code", return_value=("61009037", "gmail_cli")):
+                        res = apply_to_job(job, CandidateProfile.load(), headless=True)
+                    self.assertEqual(res.status, "APPLIED", msg=res.error)
+
+                    job2 = JobTarget("t-otp-2", "Cloudflare", "AI Engineer", f"http://127.0.0.1:{port}/otp.html", "greenhouse", "test")
+                    with patch("jobmaxxxxing.applicator.fetch_greenhouse_security_code", return_value=(None, "no_email_reader_configured")):
+                        res2 = apply_to_job(job2, CandidateProfile.load(), headless=True)
+                    self.assertEqual(res2.status, "NEEDS_EMAIL_OTP", msg=res2.error)
+                finally:
+                    httpd.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
