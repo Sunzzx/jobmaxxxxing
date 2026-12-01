@@ -1,0 +1,131 @@
+"""CLI entrypoint for jobmaxxxxing — real-time job discovery + verified form submission."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Set
+
+from jobmaxxxxing.applicator import LINKEDIN_STATE_PATH, ApplicationResult, apply_to_job
+from jobmaxxxxing.profile import CandidateProfile
+from jobmaxxxxing.sources import discover_live_jobs
+
+HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
+STATE_DIR = HERMES_DIR / "state"
+LEDGER_PATH = STATE_DIR / "APPLICATIONS_LEDGER.json"
+SEEN_PATH = STATE_DIR / "jobmaxxxxing_seen.json"
+
+
+def _load_list(path: Path) -> List[Dict[str, Any]]:
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+    return []
+
+
+def _save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _interactive_linkedin_login() -> int:
+    from playwright.sync_api import sync_playwright
+
+    LINKEDIN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=False)
+        ctx = browser.new_context()
+        page = ctx.new_page()
+        page.goto("https://www.linkedin.com/login")
+        print("Log into LinkedIn in the opened browser window, then press Enter here...")
+        input()
+        ctx.storage_state(path=str(LINKEDIN_STATE_PATH))
+        browser.close()
+    print(f"Saved LinkedIn session to {LINKEDIN_STATE_PATH}")
+    return 0
+
+
+def run_jobmaxxxxing(max_apply: int = 5, max_attempts: int = 12, dry_run: bool = False) -> int:
+    profile = CandidateProfile.load()
+    ledger = _load_list(LEDGER_PATH)
+    seen_data = _load_list(SEEN_PATH)
+
+    seen_ids: Set[str] = {str(x.get("id", "")) for x in ledger if x.get("id")}
+    seen_ids.update(str(x.get("id", "")) for x in seen_data if x.get("id"))
+
+    targets = discover_live_jobs(seen_ids=seen_ids, max_results=max_attempts)
+    if dry_run:
+        for t in targets:
+            print(f"[DRY-RUN] {t.ats_type.upper()} | {t.company} — {t.role_title} | {t.apply_url}")
+        return 0
+
+    applied: List[ApplicationResult] = []
+    blocked: List[ApplicationResult] = []
+
+    for job in targets:
+        if len(applied) >= max_apply:
+            break
+        res = apply_to_job(job, profile, headless=True)
+        seen_data.append({
+            "id": res.job_id,
+            "company": res.company,
+            "role_title": res.role_title,
+            "apply_url": res.apply_url,
+            "status": res.status,
+            "checked_at": datetime.datetime.now().astimezone().isoformat(),
+        })
+        if res.status == "APPLIED":
+            applied.append(res)
+            ledger.append({
+                "id": res.job_id,
+                "company": res.company,
+                "role_title": res.role_title,
+                "apply_url": res.apply_url,
+                "ats_type": res.ats_type,
+                "submitted_at": datetime.datetime.now().astimezone().isoformat(),
+                "receipt_screenshot": res.receipt_screenshot,
+                "confirmation_excerpt": res.confirmation_excerpt,
+                "resume_path": res.resume_used,
+                "status": "APPLIED",
+            })
+        else:
+            blocked.append(res)
+
+    _save_json(LEDGER_PATH, ledger)
+    _save_json(SEEN_PATH, seen_data[-500:])
+
+    # User-requested output: ONLY report where we actually applied (no scout fluff)
+    if applied:
+        print(f"Applied to {len(applied)} job(s):")
+        for a in applied:
+            print(f"- {a.company} | {a.role_title} | {a.apply_url} | Proof: {a.receipt_screenshot}")
+    else:
+        print("Applied to 0 jobs this run.")
+        for b in blocked[:5]:
+            print(f"  [{b.status}] {b.company} — {b.role_title}: {b.error}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="jobmaxxxxing — real-time ATS job application bot")
+    parser.add_argument("--max-apply", type=int, default=5, help="Max verified applications per run")
+    parser.add_argument("--max-attempts", type=int, default=12, help="Max ATS forms to attempt per run")
+    parser.add_argument("--dry-run", action="store_true", help="List live ATS targets without submitting")
+    parser.add_argument("--linkedin-login", action="store_true", help="Open browser to save LinkedIn session")
+    args = parser.parse_args()
+
+    if args.linkedin_login:
+        return _interactive_linkedin_login()
+    return run_jobmaxxxxing(max_apply=args.max_apply, max_attempts=args.max_attempts, dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
