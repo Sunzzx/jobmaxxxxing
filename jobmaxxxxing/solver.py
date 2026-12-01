@@ -1,34 +1,61 @@
-"""Screening question, MCQ, and coding assessment solver (Ollama + deterministic rules)."""
+"""Screening question, MCQ, and coding assessment solver (Hermes Gateway AI + deterministic rules)."""
 
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
+from pathlib import Path
 from typing import List, Optional
 
 from jobmaxxxxing.profile import CandidateProfile
 
+HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
+ENV_PATH = HERMES_DIR / ".env"
 
-def _query_ollama(prompt: str, timeout: int = 12) -> Optional[str]:
-    """Use local Ollama if running and a model is available."""
+
+def _load_api_server_key() -> str:
+    key = os.environ.get("API_SERVER_KEY", "").strip()
+    if key:
+        return key
+    if ENV_PATH.exists():
+        try:
+            for line in ENV_PATH.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith("API_SERVER_KEY="):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+        except Exception:
+            pass
+    return ""
+
+
+def _query_hermes_gateway(prompt: str, timeout: int = 45) -> Optional[str]:
+    """Use Hermes's own running OpenAI-compatible API server (http://127.0.0.1:8642)."""
+    key = _load_api_server_key()
+    if not key:
+        return None
     try:
-        req = urllib.request.Request("http://127.0.0.1:11434/api/tags")
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            tags = json.loads(resp.read().decode("utf-8"))
-        models = [m.get("name") for m in tags.get("models", []) if m.get("name")]
-        if not models:
-            return None
-        gen_req = urllib.request.Request(
-            "http://127.0.0.1:11434/api/generate",
-            data=json.dumps({"model": models[0], "prompt": prompt, "stream": False}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+        req = urllib.request.Request(
+            "http://127.0.0.1:8642/v1/chat/completions",
+            data=json.dumps({
+                "model": "hermes-agent",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 250,
+            }).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {key}",
+            },
             method="POST",
         )
-        with urllib.request.urlopen(gen_req, timeout=timeout) as resp:
-            out = json.loads(resp.read().decode("utf-8")).get("response", "").strip()
-            return out or None
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            choices = data.get("choices", [])
+            if choices:
+                out = choices[0].get("message", {}).get("content", "").strip()
+                return out or None
     except Exception:
         return None
+    return None
 
 
 def answer_text_question(question: str, profile: CandidateProfile, company: str = "", role: str = "") -> str:
@@ -70,11 +97,11 @@ def answer_text_question(question: str, profile: CandidateProfile, company: str 
     if "referred" in q or "how did you hear" in q:
         return "Company Careers Page"
 
-    # Try local Ollama for custom / open-ended prompts
-    llm_answer = _query_ollama(
+    # Try Hermes Gateway AI (http://127.0.0.1:8642) for custom / open-ended prompts
+    llm_answer = _query_hermes_gateway(
         f"You are {profile.full_name}, a CS/Data Science student at {profile.university} "
         f"(GitHub: {profile.github}) applying for {role} at {company}. "
-        f"Answer this job application question concisely in 2-3 sentences:\n{question}"
+        f"Answer this job application question concisely in 2-3 plain sentences with no markdown:\n{question}"
     )
     if llm_answer:
         return llm_answer
