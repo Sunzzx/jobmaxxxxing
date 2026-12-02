@@ -7,9 +7,11 @@ import datetime
 import fcntl
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
+from urllib.parse import parse_qs, urlparse
 
 from jobmaxxxxing.applicator import ApplicationResult, apply_to_job
 from jobmaxxxxing.profile import CandidateProfile
@@ -154,6 +156,87 @@ def run_jobmaxxxxing(max_apply: int = 10, max_attempts: int = 60, dry_run: bool 
                 pass
 
 
+def _norm_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def _norm_url(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urlparse(url.strip())
+    gh_jid = parse_qs(parsed.query).get("gh_jid", [""])[0]
+    base = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path.rstrip('/').lower()}"
+    return f"{base}?gh_jid={gh_jid}" if gh_jid else base
+
+
+def filter_and_prioritize_targets(
+    targets: List[Any],
+    ledger: List[Dict[str, Any]],
+    seen_data: List[Dict[str, Any]],
+) -> List[Any]:
+    """Exclude duplicate (company, role) or URL applications and prioritize new companies first."""
+    applied_roles: Set[Tuple[str, str]] = set()
+    applied_urls: Set[str] = set()
+    applied_companies: Set[str] = set()
+
+    for row in ledger:
+        comp = _norm_key(str(row.get("company", "")))
+        role = _norm_key(str(row.get("role_title") or row.get("title") or row.get("role") or ""))
+        url = _norm_url(str(row.get("apply_url") or row.get("url") or ""))
+        if comp:
+            applied_companies.add(comp)
+        if comp and role:
+            applied_roles.add((comp, role))
+        if url:
+            applied_urls.add(url)
+
+    for row in seen_data:
+        st = str(row.get("status", "")).upper()
+        if st not in ("APPLIED", "ALREADY_APPLIED"):
+            continue
+        comp = _norm_key(str(row.get("company", "")))
+        role = _norm_key(str(row.get("role_title", "")))
+        url = _norm_url(str(row.get("apply_url", "")))
+        if comp:
+            applied_companies.add(comp)
+        if comp and role:
+            applied_roles.add((comp, role))
+        if url:
+            applied_urls.add(url)
+
+    deduped_new_first_pass: List[Any] = []
+    deduped_new_overflow: List[Any] = []
+    deduped_known_companies: List[Any] = []
+    batch_roles: Set[Tuple[str, str]] = set()
+    batch_urls: Set[str] = set()
+    new_comp_picked: Set[str] = set()
+
+    for t in targets:
+        comp = _norm_key(t.company)
+        role = _norm_key(t.role_title)
+        url = _norm_url(t.apply_url)
+        role_key = (comp, role)
+        if (comp and role and role_key in applied_roles) or (url and url in applied_urls):
+            continue
+        if (comp and role and role_key in batch_roles) or (url and url in batch_urls):
+            continue
+        if comp and role:
+            batch_roles.add(role_key)
+        if url:
+            batch_urls.add(url)
+
+        if comp not in applied_companies:
+            if comp not in new_comp_picked:
+                new_comp_picked.add(comp)
+                deduped_new_first_pass.append(t)
+            else:
+                deduped_new_overflow.append(t)
+        else:
+            deduped_known_companies.append(t)
+
+    return deduped_new_first_pass + deduped_new_overflow + deduped_known_companies
+
+
 def _run_jobmaxxxxing_locked(max_apply: int = 10, max_attempts: int = 60, dry_run: bool = False) -> int:
     profile = CandidateProfile.load()
     ledger = _load_list(LEDGER_PATH)
@@ -163,7 +246,8 @@ def _run_jobmaxxxxing_locked(max_apply: int = 10, max_attempts: int = 60, dry_ru
     seen_ids: Set[str] = {str(x.get("id", "")) for x in ledger if x.get("id")}
     seen_ids.update(str(x.get("id", "")) for x in seen_data if x.get("id") and _should_skip_seen(x, now))
 
-    targets = discover_live_jobs(seen_ids=seen_ids, max_results=max(max_attempts + 20, 80))
+    raw_targets = discover_live_jobs(seen_ids=seen_ids, max_results=max(max_attempts + 40, 120))
+    targets = filter_and_prioritize_targets(raw_targets, ledger, seen_data)
     if dry_run:
         for t in targets[:max_attempts]:
             print(f"[DRY-RUN] {t.ats_type.upper()} | {t.company} — {t.role_title} | {t.apply_url}")
@@ -173,10 +257,13 @@ def _run_jobmaxxxxing_locked(max_apply: int = 10, max_attempts: int = 60, dry_ru
     blocked: List[ApplicationResult] = []
     seen_by_id: Dict[str, Dict[str, Any]] = {str(x["id"]): x for x in seen_data if x.get("id")}
     linkedin_needs_auth = False
+    run_applied_companies: Set[str] = set()
 
     for job in targets[:max_attempts]:
         if len(applied) >= max_apply:
             break
+        if _norm_key(job.company) in run_applied_companies:
+            continue
         if job.ats_type == "linkedin" and linkedin_needs_auth:
             continue
         res = apply_to_job(job, profile, headless=True)
@@ -193,6 +280,7 @@ def _run_jobmaxxxxing_locked(max_apply: int = 10, max_attempts: int = 60, dry_ru
         }
         if res.status == "APPLIED":
             applied.append(res)
+            run_applied_companies.add(_norm_key(res.company))
             ledger.append({
                 "id": res.job_id,
                 "company": res.company,

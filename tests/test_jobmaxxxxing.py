@@ -259,6 +259,25 @@ Date: Tue, 01 Dec 2026 14:53:32 +0000
                 finally:
                     httpd.shutdown()
 
+    def test_filter_and_prioritize_targets_dedup_and_new_companies(self):
+        from jobmaxxxxing.cli import filter_and_prioritize_targets
+
+        targets = [
+            JobTarget("1", "Anthropic", "ML Engineer", "https://job-boards.greenhouse.io/anthropic/jobs/999", "greenhouse", "test"),
+            JobTarget("2", "Anthropic", "Research Engineer", "https://job-boards.greenhouse.io/anthropic/jobs/888", "greenhouse", "test"),
+            JobTarget("3", "NewCo", "AI Engineer", "https://boards.greenhouse.io/newco/jobs/1", "greenhouse", "test"),
+            JobTarget("4", "NewCo", "Backend Engineer", "https://boards.greenhouse.io/newco/jobs/2", "greenhouse", "test"),
+            JobTarget("5", "NewCo", "AI Engineer", "https://boards.greenhouse.io/newco/jobs/1?utm=abc", "greenhouse", "test"),
+            JobTarget("6", "FreshCorp", "ML Systems Engineer", "https://jobs.ashbyhq.com/freshcorp/123", "ashby", "test"),
+        ]
+        ledger = [{"company": "Anthropic", "role_title": "ML Engineer", "apply_url": "https://job-boards.greenhouse.io/anthropic/jobs/111"}]
+        ordered = filter_and_prioritize_targets(targets, ledger, [])
+        ids = [t.job_id for t in ordered]
+        self.assertNotIn("1", ids)  # duplicate (company, role) excluded
+        self.assertNotIn("5", ids)  # duplicate URL/role in same batch excluded
+        self.assertEqual(ids[:2], ["3", "6"])  # new companies spread 1st pass
+        self.assertEqual(ids[2:], ["4", "2"])  # overflow new company, then known company
+
 
 if __name__ == "__main__":
     unittest.main()
