@@ -61,11 +61,12 @@ class ApplicationResult:
 def _page_needs_email_verification(page: Page) -> bool:
     """Detect Greenhouse's 8-character email security code challenge."""
     try:
-        sec_input = page.locator("#security-input-0")
-        if sec_input.count() > 0 and sec_input.first.is_visible(timeout=500):
-            return True
+        for sel in ("#security-input-0", "input[id^='security-input']", "input[name*='security_code' i]"):
+            sec_input = page.locator(sel)
+            if sec_input.count() > 0 and sec_input.first.is_visible(timeout=500):
+                return True
         body_lower = page.inner_text("body", timeout=1500).lower()
-        if "enter the 8-character code" in body_lower:
+        if "enter the 8-character code" in body_lower or "security code field on your application" in body_lower:
             return True
     except Exception:
         pass
@@ -476,7 +477,7 @@ def _apply_linkedin_easy_apply(page: Page, job: JobTarget, profile: CandidatePro
             resume_used=resume_str,
         )
 
-    easy_btn = page.locator("button.jobs-apply-button:visible, button:has-text('Easy Apply'):visible")
+    easy_btn = page.locator("button[aria-label*='Easy Apply']:visible, button.jobs-apply-button:visible, button:has-text('Easy Apply'):visible")
     if easy_btn.count() == 0:
         return ApplicationResult(
             job_id=job.job_id,
@@ -489,17 +490,19 @@ def _apply_linkedin_easy_apply(page: Page, job: JobTarget, profile: CandidatePro
             error="No Easy Apply button found on LinkedIn job page.",
         )
 
-    easy_btn.first.click(timeout=4000)
-    page.wait_for_timeout(1500)
-    if page.locator(".jobs-easy-apply-modal:visible, [role='dialog']:visible").count() == 0:
+    modal_sel = "dialog[open], [data-testid='dialog'][open], .jobs-easy-apply-modal:visible, [role='dialog']:visible"
+    easy_btn.first.click(timeout=5000)
+    try:
+        page.wait_for_selector(modal_sel, timeout=6000)
+    except Exception:
         try:
             easy_btn.first.click(timeout=2500)
-            page.wait_for_timeout(1500)
+            page.wait_for_selector(modal_sel, timeout=4000)
         except Exception:
             pass
 
     dlg_txt = ""
-    dlg = page.locator("[role='dialog']:visible")
+    dlg = page.locator(modal_sel)
     if dlg.count() > 0:
         try:
             dlg_txt = dlg.first.inner_text(timeout=800).lower()
@@ -522,11 +525,16 @@ def _apply_linkedin_easy_apply(page: Page, job: JobTarget, profile: CandidatePro
 
     for _step in range(12):
         _fill_generic_fields(page, job, profile, resume_pdf)
+        scope = dlg.first if dlg.count() > 0 else page
 
-        submit_btn = page.locator("button[aria-label*='Submit application']:visible, button:has-text('Submit application'):visible")
+        submit_btn = scope.locator(
+            "button[aria-label*='Submit application']:visible, "
+            "button:has-text('Submit application'):visible, "
+            "button:has-text('Submit'):visible"
+        )
         if submit_btn.count() > 0:
             submit_btn.first.click(timeout=4000)
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(3500)
             conf = _extract_confirmation(page)
             if conf:
                 shot_path = RECEIPTS_DIR / f"{job.job_id}.png"
@@ -543,18 +551,19 @@ def _apply_linkedin_easy_apply(page: Page, job: JobTarget, profile: CandidatePro
                     resume_used=resume_str,
                 )
 
-        next_btn = page.locator(
+        next_btn = scope.locator(
             "button[aria-label*='Continue to next step']:visible, "
             "button[aria-label*='Review your application']:visible, "
             "button:has-text('Review'):visible, "
-            "button:has-text('Next'):visible"
+            "button:has-text('Next'):visible, "
+            "button:has-text('Continue'):visible"
         )
         if next_btn.count() == 0:
             break
         next_btn.first.click(timeout=4000)
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1500)
 
-        err_loc = page.locator(".artdeco-inline-feedback--error:visible")
+        err_loc = scope.locator(".artdeco-inline-feedback--error:visible, [role='alert']:visible")
         if err_loc.count() > 0:
             err_txt = " | ".join(err_loc.all_inner_texts())[:180]
             return ApplicationResult(
@@ -749,22 +758,7 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                     error="No clickable submit button found on page.",
                 )
 
-            page.wait_for_timeout(4500)
-            if _page_has_blocking_captcha(page):
-                context.close()
-                if browser:
-                    browser.close()
-                return ApplicationResult(
-                    job_id=job.job_id,
-                    company=job.company,
-                    role_title=job.role_title,
-                    apply_url=job.apply_url,
-                    ats_type=job.ats_type,
-                    status="BLOCKED_CAPTCHA",
-                    resume_used=resume_str,
-                    error="Interactive CAPTCHA / verification triggered on submit.",
-                )
-
+            page.wait_for_timeout(5500)
             if _page_needs_email_verification(page):
                 code, otp_status = fetch_greenhouse_security_code(
                     job.company,
@@ -805,20 +799,6 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                         error="Submit button not found after entering Greenhouse security code.",
                     )
                 page.wait_for_timeout(4500)
-                if _page_has_blocking_captcha(page):
-                    context.close()
-                    if browser:
-                        browser.close()
-                    return ApplicationResult(
-                        job_id=job.job_id,
-                        company=job.company,
-                        role_title=job.role_title,
-                        apply_url=job.apply_url,
-                        ats_type=job.ats_type,
-                        status="BLOCKED_CAPTCHA",
-                        resume_used=resume_str,
-                        error="Interactive CAPTCHA triggered after security code.",
-                    )
                 if _page_needs_email_verification(page):
                     context.close()
                     if browser:
@@ -833,6 +813,34 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                         resume_used=resume_str,
                         error="Submitted Greenhouse security code was rejected or expired.",
                     )
+                if _page_has_blocking_captcha(page):
+                    context.close()
+                    if browser:
+                        browser.close()
+                    return ApplicationResult(
+                        job_id=job.job_id,
+                        company=job.company,
+                        role_title=job.role_title,
+                        apply_url=job.apply_url,
+                        ats_type=job.ats_type,
+                        status="BLOCKED_CAPTCHA",
+                        resume_used=resume_str,
+                        error="Interactive CAPTCHA triggered after security code.",
+                    )
+            elif _page_has_blocking_captcha(page):
+                context.close()
+                if browser:
+                    browser.close()
+                return ApplicationResult(
+                    job_id=job.job_id,
+                    company=job.company,
+                    role_title=job.role_title,
+                    apply_url=job.apply_url,
+                    ats_type=job.ats_type,
+                    status="BLOCKED_CAPTCHA",
+                    resume_used=resume_str,
+                    error="Interactive CAPTCHA / verification triggered on submit.",
+                )
 
             confirmation = _extract_confirmation(page)
             if confirmation:

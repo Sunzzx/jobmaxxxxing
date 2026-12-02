@@ -131,7 +131,7 @@ def _fetch_via_imap(
             status, data = imap.search(None, '(FROM "greenhouse")')
             if status != "OK" or not data or not data[0]:
                 return None, "pending"
-            msg_ids = data[0].split()[-8:]
+            msg_ids = data[0].split()[-15:]
             for msg_id in reversed(msg_ids):
                 f_status, msg_data = imap.fetch(msg_id, "(RFC822)")
                 if f_status != "OK" or not msg_data:
@@ -199,7 +199,7 @@ def _fetch_via_gmail_cli(company: str, since_epoch: float) -> Tuple[Optional[str
         return None, "unavailable"
     try:
         proc = subprocess.run(
-            [gmail_bin, "readonly", "read", "from:greenhouse Security code", "--max", "5"],
+            [gmail_bin, "readonly", "read", "from:greenhouse Security code", "--max", "10"],
             capture_output=True,
             text=True,
             timeout=15,
