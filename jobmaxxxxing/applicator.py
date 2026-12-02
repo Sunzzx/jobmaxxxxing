@@ -500,6 +500,15 @@ def _apply_linkedin_easy_apply(page: Page, job: JobTarget, profile: CandidatePro
             page.wait_for_selector(modal_sel, timeout=4000)
         except Exception:
             pass
+    try:
+        page.wait_for_selector(
+            "dialog[open] button:has-text('Next'), dialog[open] button:has-text('Review'), "
+            "dialog[open] button:has-text('Submit'), dialog[open] input, "
+            "[role='dialog'] button:has-text('Next'), [role='dialog'] button:has-text('Submit')",
+            timeout=6000,
+        )
+    except Exception:
+        page.wait_for_timeout(1500)
 
     dlg_txt = ""
     dlg = page.locator(modal_sel)
