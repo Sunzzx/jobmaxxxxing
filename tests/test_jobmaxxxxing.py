@@ -56,6 +56,36 @@ class TestJobmaxxxxing(unittest.TestCase):
         self.assertEqual(detect_ats_type("https://jobs.lever.co/mistral/abc"), "lever")
         self.assertEqual(detect_ats_type("https://jobs.ashbyhq.com/openai/xyz"), "ashby")
         self.assertEqual(detect_ats_type("https://www.linkedin.com/jobs/view/123"), "linkedin")
+        self.assertEqual(detect_ats_type("https://www.coinbase.com/careers/positions/1?gh_jid=8175569"), "greenhouse")
+
+    def test_resolve_greenhouse_career_shell_gh_jid(self):
+        from jobmaxxxxing.sources import (
+            extract_gh_jid,
+            greenhouse_embed_url,
+            infer_greenhouse_board,
+            resolve_greenhouse_apply_url,
+        )
+
+        shell = "https://www.coinbase.com/careers/positions/8175569?gh_jid=8175569"
+        self.assertEqual(extract_gh_jid(shell), "8175569")
+        self.assertEqual(extract_gh_jid("https://jobs.dropbox.com/listing/7758123"), "7758123")
+        self.assertEqual(infer_greenhouse_board(shell, company="coinbase"), "coinbase")
+        self.assertEqual(infer_greenhouse_board("https://stripe.com/jobs/search?gh_jid=8301379", ""), "stripe")
+        self.assertEqual(infer_greenhouse_board("https://careers.datadoghq.com/detail/8181440/?gh_jid=8181440", ""), "datadog")
+        self.assertEqual(
+            resolve_greenhouse_apply_url(shell, company="coinbase"),
+            greenhouse_embed_url("coinbase", "8175569"),
+        )
+        self.assertEqual(
+            resolve_greenhouse_apply_url("https://stripe.com/jobs/search?gh_jid=8301379", company="stripe"),
+            "https://job-boards.greenhouse.io/embed/job_app?for=stripe&token=8301379",
+        )
+        # Already-embed URLs stay put.
+        embed = "https://job-boards.greenhouse.io/embed/job_app?for=dropbox&token=1"
+        self.assertEqual(resolve_greenhouse_apply_url(embed, "dropbox"), embed)
+        # Lever untouched.
+        lever = "https://jobs.lever.co/spotify/abc/apply"
+        self.assertEqual(resolve_greenhouse_apply_url(lever, "spotify"), lever)
 
     def test_role_filtering(self):
         self.assertTrue(matches_target_role("Machine Learning Engineer"))

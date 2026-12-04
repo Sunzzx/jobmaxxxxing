@@ -132,6 +132,34 @@ class JobTarget:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+# Host / brand → Greenhouse board slug for career-shell pages that only carry gh_jid.
+CAREER_SHELL_BOARD_HINTS: Dict[str, str] = {
+    "coinbase.com": "coinbase",
+    "stripe.com": "stripe",
+    "dropbox.com": "dropbox",
+    "mongodb.com": "mongodb",
+    "datadoghq.com": "datadog",
+    "elastic.co": "elastic",
+    "duolingo.com": "duolingo",
+    "databricks.com": "databricks",
+    "cloudflare.com": "cloudflare",
+    "reddit.com": "reddit",
+    "twilio.com": "twilio",
+    "figma.com": "figma",
+    "gitlab.com": "gitlab",
+    "discord.com": "discord",
+    "airtable.com": "airtable",
+    "vercel.com": "vercel",
+    "brex.com": "brex",
+    "affirm.com": "affirm",
+    "gusto.com": "gusto",
+    "checkr.com": "checkr",
+    "flexport.com": "flexport",
+    "faire.com": "faire",
+    "anthropic.com": "anthropic",
+}
+
+
 def detect_ats_type(url: str) -> str:
     u = (url or "").lower()
     if "greenhouse.io" in u:
@@ -142,7 +170,111 @@ def detect_ats_type(url: str) -> str:
         return "ashby"
     if "linkedin.com" in u:
         return "linkedin"
+    # Career shells often only expose ?gh_jid=… without greenhouse host.
+    if "gh_jid=" in u:
+        return "greenhouse"
     return "generic"
+
+
+def extract_gh_jid(url: str) -> str:
+    """Pull Greenhouse job token from query string or common career path shapes."""
+    if not url:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return ""
+    qs = urllib.parse.parse_qs(parsed.query)
+    for key in ("gh_jid", "gh_src", "token", "jobId", "job_id", "jid"):
+        vals = qs.get(key) or []
+        if vals and re.fullmatch(r"\d{5,}", str(vals[0])):
+            return str(vals[0])
+    # Path patterns: /jobs/123, /positions/123, /listing/123, /detail/123/
+    m = re.search(
+        r"/(?:jobs|positions|listing|detail|job|open-positions)/(?:job/)?(\d{5,})",
+        parsed.path or "",
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _normalize_board_slug(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "", (value or "").strip().lower())
+    aliases = {
+        "datadoghq": "datadog",
+        "elasticsearch": "elastic",
+        "togetherai": "togetherai",
+        "scaleai": "scaleai",
+    }
+    return aliases.get(slug, slug)
+
+
+def infer_greenhouse_board(url: str = "", company: str = "") -> str:
+    """Best-effort Greenhouse board slug from company name or career-shell host."""
+    company_slug = _normalize_board_slug(company)
+    if company_slug in {_normalize_board_slug(b) for b in GREENHOUSE_BOARDS} or company_slug in {
+        _normalize_board_slug(v) for v in CAREER_SHELL_BOARD_HINTS.values()
+    }:
+        # Prefer canonical board list spelling when available.
+        for b in GREENHOUSE_BOARDS:
+            if _normalize_board_slug(b) == company_slug:
+                return b
+        return company_slug
+
+    host = ""
+    try:
+        host = (urllib.parse.urlparse(url).netloc or "").lower()
+    except Exception:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    for suffix, board in CAREER_SHELL_BOARD_HINTS.items():
+        if host == suffix or host.endswith("." + suffix):
+            return board
+    # jobs.<board>.com / careers.<board>.com leftovers
+    m = re.match(r"^(?:jobs|careers|apply)\.([a-z0-9-]+)\.", host)
+    if m:
+        guess = _normalize_board_slug(m.group(1))
+        for b in GREENHOUSE_BOARDS:
+            if _normalize_board_slug(b) == guess:
+                return b
+        if guess:
+            return guess
+    return company_slug
+
+
+def greenhouse_embed_url(board: str, gh_jid: str) -> str:
+    board = (board or "").strip()
+    gh_jid = (gh_jid or "").strip()
+    if not board or not re.fullmatch(r"\d{5,}", gh_jid):
+        return ""
+    return f"https://job-boards.greenhouse.io/embed/job_app?for={urllib.parse.quote(board)}&token={gh_jid}"
+
+
+def resolve_greenhouse_apply_url(url: str, company: str = "") -> str:
+    """Rewrite career-shell / opaque GH links to the public Greenhouse embed application form.
+
+    Coinbase/Stripe/Dropbox/etc. career pages often ship only `?gh_jid=` and never mount a
+    submitable form in the shell document. Navigating straight to the Greenhouse embed avoids
+    the no-submit FORM_INCOMPLETE dead-end.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+    low = raw.lower()
+    # Already on Greenhouse boards / embed — keep as-is (except force embed when only path jobs URL is flaky).
+    if "greenhouse.io/embed/job_app" in low:
+        return raw
+    gh_jid = extract_gh_jid(raw)
+    if not gh_jid:
+        return raw
+    board = infer_greenhouse_board(raw, company)
+    if not board:
+        return raw
+    embed = greenhouse_embed_url(board, gh_jid)
+    return embed or raw
 
 
 def make_job_id(company: str, role_title: str, apply_url: str) -> str:
@@ -178,7 +310,19 @@ def _fetch_one_gh(slug: str, limit: int) -> List[JobTarget]:
             if not title or not url or not matches_target_role(title):
                 continue
             loc = str((item.get("location") or {}).get("name", ""))
-            out.append(JobTarget(make_job_id(slug, title, url), slug, title, url, "greenhouse", "greenhouse_api", location=loc))
+            # Prefer Greenhouse embed over career-shell absolute_url (Coinbase/Stripe/Dropbox shells).
+            apply_url = resolve_greenhouse_apply_url(url, company=slug)
+            out.append(
+                JobTarget(
+                    make_job_id(slug, title, apply_url),
+                    slug,
+                    title,
+                    apply_url,
+                    "greenhouse",
+                    "greenhouse_api",
+                    location=loc,
+                )
+            )
             if len(out) >= limit:
                 break
     except Exception:

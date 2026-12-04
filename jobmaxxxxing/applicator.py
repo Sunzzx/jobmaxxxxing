@@ -22,6 +22,7 @@ from jobmaxxxxing.sources import (
     apply_stealth,
     chrome_profile_has_li_at,
     is_chrome_profile_locked,
+    resolve_greenhouse_apply_url,
 )
 
 HERMES_DIR = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
@@ -1040,7 +1041,14 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
 
             page.set_default_timeout(timeout_ms)
             wait_mode = "commit" if job.ats_type == "lever" else "domcontentloaded"
-            page.goto(job.apply_url, wait_until=wait_mode, timeout=max(timeout_ms, 20000))
+            # Career shells (Coinbase/Stripe/Dropbox/…) → Greenhouse embed before first paint.
+            navigate_url = job.apply_url
+            if job.ats_type != "linkedin":
+                resolved = resolve_greenhouse_apply_url(job.apply_url, company=job.company)
+                if resolved and resolved != job.apply_url:
+                    navigate_url = resolved
+                    job.ats_type = "greenhouse"
+            page.goto(navigate_url, wait_until=wait_mode, timeout=max(timeout_ms, 20000))
             try:
                 page.wait_for_selector(
                     "input, textarea, select, button[type='submit'], #submit_app, #btn-submit, iframe[src*='greenhouse.io/embed'], button.jobs-apply-button",
@@ -1060,6 +1068,17 @@ def apply_to_job(job: JobTarget, profile: CandidateProfile, headless: bool = Tru
                     iframe_src = gh_iframe.first.get_attribute("src")
                     if iframe_src:
                         page.goto(iframe_src, wait_until="domcontentloaded", timeout=max(timeout_ms, 15000))
+                        try:
+                            page.wait_for_selector("input, textarea, button[type='submit'], #submit_app", timeout=7000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(600)
+                else:
+                    # Shell still empty after initial resolve: retry gh_jid embed from live URL.
+                    live_url = page.url or job.apply_url
+                    retry_embed = resolve_greenhouse_apply_url(live_url, company=job.company)
+                    if retry_embed and retry_embed not in (live_url, navigate_url):
+                        page.goto(retry_embed, wait_until="domcontentloaded", timeout=max(timeout_ms, 15000))
                         try:
                             page.wait_for_selector("input, textarea, button[type='submit'], #submit_app", timeout=7000)
                         except Exception:
