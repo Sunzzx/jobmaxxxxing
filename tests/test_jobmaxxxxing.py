@@ -278,6 +278,81 @@ Date: Tue, 01 Dec 2026 14:53:32 +0000
         self.assertEqual(ids[:2], ["3", "6"])  # new companies spread 1st pass
         self.assertEqual(ids[2:], ["4", "2"])  # overflow new company, then known company
 
+    def test_validation_retry_placeholder_select_and_certify(self):
+        """Post-submit recovery fills stuck SELECT... and required certify checkbox."""
+        html = """<!doctype html><html><body>
+          <form id="f" onsubmit="return handleSubmit(event)">
+            <label for="first_name">First Name</label>
+            <input id="first_name" name="first_name" type="text" required />
+            <label for="email">Email</label>
+            <input id="email" name="email" type="email" required />
+            <label for="loc">Location</label>
+            <select id="loc" name="loc" required>
+              <option value="">SELECT...</option>
+              <option value="blr">Bengaluru, India</option>
+              <option value="remote">Remote</option>
+            </select>
+            <label for="cert">
+              <input id="cert" name="cert" type="checkbox" />
+              I hereby certify that I have not knowingly withheld any information
+            </label>
+            <div id="err" role="alert" style="display:none;color:red"></div>
+            <button type="submit">Submit Application</button>
+          </form>
+          <script>
+            let stage = 0;
+            function handleSubmit(e) {
+              e.preventDefault();
+              const loc = document.getElementById('loc');
+              const cert = document.getElementById('cert');
+              const err = document.getElementById('err');
+              if (!loc.value || !cert.checked) {
+                err.style.display = 'block';
+                err.innerText = 'Your form needs corrections. Missing entry for required field: ' +
+                  (!loc.value ? 'Location' : 'I hereby certify that I have not knowingly withheld');
+                loc.setAttribute('aria-invalid', !loc.value ? 'true' : 'false');
+                return false;
+              }
+              document.body.innerHTML = '<h2>Thank you for applying! We have received your application.</h2>';
+              return false;
+            }
+          </script>
+        </body></html>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "val.html").write_text(html, encoding="utf-8")
+
+            class Handler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=tmp, **kwargs)
+
+                def log_message(self, *args):
+                    pass
+
+            with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    job = JobTarget(
+                        "t-val-retry",
+                        "RetryCorp",
+                        "ML Engineer",
+                        f"http://127.0.0.1:{port}/val.html",
+                        "greenhouse",
+                        "test",
+                    )
+                    res = apply_to_job(job, CandidateProfile.load(), headless=True)
+                    self.assertEqual(res.status, "APPLIED", msg=res.error)
+                    self.assertIn("thank you for applying", res.confirmation_excerpt.lower())
+                finally:
+                    httpd.shutdown()
+
+    def test_collect_validation_helpers_unit(self):
+        from jobmaxxxxing.applicator import PLACEHOLDER_SELECT_VALUES, CONFIRMATION_PHRASES
+
+        self.assertIn("select...", PLACEHOLDER_SELECT_VALUES)
+        self.assertIn("we'll be in touch", CONFIRMATION_PHRASES)
+
 
 if __name__ == "__main__":
     unittest.main()
