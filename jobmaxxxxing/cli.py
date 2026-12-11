@@ -19,6 +19,7 @@ from jobmaxxxxing.sources import (
     CHROME_PERSISTENT_IGNORE_ARGS,
     CHROME_PROFILE_DIR,
     LINKEDIN_STATE_PATH,
+    chrome_profile_has_li_at,
     discover_live_jobs,
     is_chrome_profile_locked,
 )
@@ -246,9 +247,14 @@ def _run_jobmaxxxxing_locked(max_apply: int = 10, max_attempts: int = 60, dry_ru
     seen_ids: Set[str] = {str(x.get("id", "")) for x in ledger if x.get("id")}
     seen_ids.update(str(x.get("id", "")) for x in seen_data if x.get("id") and _should_skip_seen(x, now))
 
-    raw_targets = discover_live_jobs(seen_ids=seen_ids, max_results=max(max_attempts + 40, 120))
+    has_li_at = chrome_profile_has_li_at(CHROME_PROFILE_DIR)
+    raw_targets = discover_live_jobs(seen_ids=seen_ids, max_results=max(max_attempts + 80, 160), include_linkedin=has_li_at)
+    if not has_li_at:
+        raw_targets = [t for t in raw_targets if t.ats_type != "linkedin"]
     targets = filter_and_prioritize_targets(raw_targets, ledger, seen_data)
     if dry_run:
+        if not has_li_at:
+            print("[DRY-RUN] Note: LinkedIn skipped (no li_at cookie; run --linkedin-login to re-enable).")
         for t in targets[:max_attempts]:
             print(f"[DRY-RUN] {t.ats_type.upper()} | {t.company} — {t.role_title} | {t.apply_url}")
         return 0
@@ -256,7 +262,7 @@ def _run_jobmaxxxxing_locked(max_apply: int = 10, max_attempts: int = 60, dry_ru
     applied: List[ApplicationResult] = []
     blocked: List[ApplicationResult] = []
     seen_by_id: Dict[str, Dict[str, Any]] = {str(x["id"]): x for x in seen_data if x.get("id")}
-    linkedin_needs_auth = False
+    linkedin_needs_auth = not has_li_at
     run_applied_companies: Set[str] = set()
 
     for job in targets[:max_attempts]:

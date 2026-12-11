@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import http.server
+import io
 import socketserver
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from jobmaxxxxing.applicator import apply_to_job
-from jobmaxxxxing.cli import _should_skip_seen
+from jobmaxxxxing.cli import _run_jobmaxxxxing_locked, _should_skip_seen
 from jobmaxxxxing.profile import CandidateProfile, select_resume_pdf
 from jobmaxxxxing.solver import _is_error_response, answer_text_question, choose_option
 from jobmaxxxxing.sources import (
     CHROME_PERSISTENT_IGNORE_ARGS,
     JobTarget,
     detect_ats_type,
+    discover_live_jobs,
+    fetch_internet_wide_jobs,
     is_chrome_profile_locked,
     matches_target_role,
 )
@@ -92,6 +97,102 @@ class TestJobmaxxxxing(unittest.TestCase):
         self.assertTrue(matches_target_role("Quantitative Researcher - Alpha"))
         self.assertFalse(matches_target_role("Account Executive, AI Native"))
         self.assertFalse(matches_target_role("Accounting Analytics & BI Engineer"))
+
+    def test_internet_wide_feeds_parse_and_deduplicate_targets(self):
+        responses = {
+            "https://himalayas.app/jobs/api?limit=50": {
+                "jobs": [
+                    {
+                        "companyName": "Himalayas Co",
+                        "title": "Machine Learning Engineer",
+                        "applicationLink": "https://boards.greenhouse.io/himalayas/jobs/1",
+                        "excerpt": "Build models",
+                    }
+                ]
+            },
+            "https://remotive.com/api/remote-jobs?category=software-dev&limit=50": {
+                "jobs": [
+                    {
+                        "company_name": "Remotive Co",
+                        "title": "Backend Engineer",
+                        "url": "https://jobs.lever.co/remotive/2",
+                        "description": "Build services",
+                    }
+                ]
+            },
+            "https://www.arbeitnow.com/api/job-board-api": {
+                "data": [
+                    {
+                        "company_name": "Duplicate Co",
+                        "title": "AI Engineer",
+                        "url": "https://boards.greenhouse.io/himalayas/jobs/1",
+                    },
+                    {
+                        "company_name": "Generic Co",
+                        "title": "Software Engineer",
+                        "url": "https://careers.example/apply/3",
+                    },
+                    {
+                        "company_name": "Marketing Co",
+                        "title": "Marketing Manager",
+                        "url": "https://jobs.example/apply/3",
+                    },
+                ]
+            },
+        }
+        with patch("jobmaxxxxing.sources._fetch_json", side_effect=lambda url: responses[url]):
+            targets = fetch_internet_wide_jobs()
+
+        self.assertEqual([target.source for target in targets], ["himalayas", "remotive"])
+        self.assertEqual([target.apply_url for target in targets], [
+            "https://boards.greenhouse.io/himalayas/jobs/1",
+            "https://jobs.lever.co/remotive/2",
+        ])
+        self.assertEqual(targets[0].description, "Build models")
+
+    def test_discovery_includes_each_supported_source(self):
+        def target(source):
+            return JobTarget(source, source, "ML Engineer", f"https://{source}.example/job", "generic", source)
+
+        with (
+            patch("jobmaxxxxing.sources.fetch_greenhouse_jobs", return_value=[target("greenhouse")]),
+            patch("jobmaxxxxing.sources.fetch_ashby_jobs", return_value=[target("ashby")]),
+            patch("jobmaxxxxing.sources.fetch_lever_jobs", return_value=[target("lever")]),
+            patch("jobmaxxxxing.sources.fetch_remoteok_ats_jobs", return_value=[target("remoteok_ats")]),
+            patch("jobmaxxxxing.sources.fetch_internet_wide_jobs", return_value=[target("internet_wide")]),
+            patch("jobmaxxxxing.sources.fetch_linkedin_easy_apply_jobs") as linkedin,
+        ):
+            targets = discover_live_jobs(seen_ids=set(), max_results=5, include_linkedin=False)
+
+        self.assertEqual([target.source for target in targets], [
+            "greenhouse", "ashby", "lever", "remoteok_ats", "internet_wide",
+        ])
+        linkedin.assert_not_called()
+
+    def test_linkedin_is_skipped_when_profile_has_no_cookie(self):
+        linkedin_job = JobTarget(
+            "linkedin-1", "LinkedIn Co", "ML Engineer",
+            "https://www.linkedin.com/jobs/view/1", "linkedin", "test",
+        )
+        greenhouse_job = JobTarget(
+            "greenhouse-1", "Greenhouse Co", "AI Engineer",
+            "https://boards.greenhouse.io/example/jobs/1", "greenhouse", "test",
+        )
+        output = io.StringIO()
+        with (
+            patch("jobmaxxxxing.cli.CandidateProfile.load", return_value=CandidateProfile()),
+            patch("jobmaxxxxing.cli._load_list", return_value=[]),
+            patch("jobmaxxxxing.cli.chrome_profile_has_li_at", return_value=False),
+            patch("jobmaxxxxing.cli.discover_live_jobs", return_value=[linkedin_job, greenhouse_job]) as discover,
+            redirect_stdout(output),
+        ):
+            result = _run_jobmaxxxxing_locked(dry_run=True)
+
+        self.assertEqual(result, 0)
+        discover.assert_called_once_with(seen_ids=set(), max_results=160, include_linkedin=False)
+        self.assertIn("LinkedIn skipped", output.getvalue())
+        self.assertIn("GREENHOUSE", output.getvalue())
+        self.assertNotIn("LINKEDIN", output.getvalue())
 
     def test_solver_fields_and_eeo(self):
         p = CandidateProfile()

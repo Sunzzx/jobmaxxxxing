@@ -528,17 +528,59 @@ def fetch_remoteok_ats_jobs(limit: int = 30) -> List[JobTarget]:
     return targets
 
 
+def fetch_internet_wide_jobs(limit: int = 80) -> List[JobTarget]:
+    """Pull live tech/AI/ML roles from internet-wide feeds (Himalayas, Remotive, Arbeitnow)."""
+    targets: List[JobTarget] = []
+    seen_urls: Set[str] = set()
+
+    def _add(company: str, title: str, url: str, source: str, desc: str = "") -> None:
+        if not title or not company or not url or url in seen_urls or not matches_target_role(title):
+            return
+        ats = detect_ats_type(url)
+        if ats == "generic":
+            return
+        seen_urls.add(url)
+        targets.append(JobTarget(make_job_id(company, title, url), company, title, url, ats, source, description=desc[:1000]))
+
+    try:
+        data = _fetch_json("https://himalayas.app/jobs/api?limit=50")
+        for item in data.get("jobs", []):
+            url = str(item.get("applicationLink") or item.get("guid") or "").strip()
+            _add(str(item.get("companyName", "")).strip(), str(item.get("title", "")).strip(), url, "himalayas", str(item.get("excerpt", "")))
+    except Exception:
+        pass
+
+    try:
+        data = _fetch_json("https://remotive.com/api/remote-jobs?category=software-dev&limit=50")
+        for item in data.get("jobs", []):
+            url = str(item.get("url") or "").strip()
+            _add(str(item.get("company_name", "")).strip(), str(item.get("title", "")).strip(), url, "remotive", str(item.get("description", "")))
+    except Exception:
+        pass
+
+    try:
+        data = _fetch_json("https://www.arbeitnow.com/api/job-board-api")
+        for item in data.get("data", [])[:120]:
+            url = str(item.get("url") or "").strip()
+            _add(str(item.get("company_name", "")).strip(), str(item.get("title", "")).strip(), url, "arbeitnow", str(item.get("description", "")))
+    except Exception:
+        pass
+
+    return targets[:limit]
+
+
 def discover_live_jobs(seen_ids: Set[str], max_results: int = 70, include_linkedin: bool = True) -> List[JobTarget]:
-    """Gather live jobs across Ashby, Lever, Greenhouse, LinkedIn Easy Apply, and RemoteOK in balanced round-robin."""
+    """Gather live jobs across Ashby, Lever, Greenhouse, LinkedIn Easy Apply, RemoteOK, and internet-wide feeds."""
     buckets: List[List[JobTarget]] = []
     if include_linkedin:
         buckets.append(fetch_linkedin_easy_apply_jobs(max_jobs=15))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
         f_ashby = ex.submit(fetch_ashby_jobs, None, 4)
         f_lever = ex.submit(fetch_lever_jobs, None, 4)
         f_gh = ex.submit(fetch_greenhouse_jobs, None, 4)
         f_rok = ex.submit(fetch_remoteok_ats_jobs, 40)
-        buckets.extend([f_gh.result(), f_ashby.result(), f_lever.result(), f_rok.result()])
+        f_web = ex.submit(fetch_internet_wide_jobs, 80)
+        buckets.extend([f_gh.result(), f_ashby.result(), f_lever.result(), f_rok.result(), f_web.result()])
 
     deduped: List[JobTarget] = []
     local_seen: Set[str] = set(seen_ids)
